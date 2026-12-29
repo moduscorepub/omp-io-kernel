@@ -1,0 +1,415 @@
+import { describe, expect, test } from "bun:test";
+import {
+  createIoKernelExtension,
+  type OmpExtensionAPI,
+  type OmpExtensionContext,
+} from "../src/omp-extension";
+import {
+  COMPACTION_TAG,
+  INBOUND_DIRECT_PULSE,
+  OUTBOUND_PULSE,
+  PULSE_SENTINEL,
+  RETRY_TAG,
+  STATIC_KERNEL_MARKER,
+} from "../src/protocol";
+import type { TurnTelemetryEvent } from "../src/telemetry";
+import type { LintResult } from "../src/linter";
+
+function createTestOmpHarness(opts: Parameters<typeof createIoKernelExtension>[0] = {}) {
+  const handlers = new Map<string, Array<(event: any, ctx: OmpExtensionContext) => any>>();
+  const commands = new Map<string, (args: string, ctx: OmpExtensionContext) => any>();
+  const warnings: string[] = [];
+  const notifications: string[] = [];
+  const statuses = new Map<string, string | undefined>();
+  const persistedEntries: Array<{ type: string; customType: string; data: any }> = [];
+  const telemetryEvents: TurnTelemetryEvent[] = [];
+  const lintResults: LintResult[] = [];
+
+  const api: OmpExtensionAPI = {
+    logger: {
+      warn: (msg) => warnings.push(msg),
+      info: () => {},
+      debug: () => {},
+    },
+    on(event, handler) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    registerCommand(name, def) {
+      commands.set(name, def.handler);
+    },
+    appendEntry(customType, data) {
+      persistedEntries.push({ type: "custom", customType, data });
+    },
+  };
+
+  createIoKernelExtension({
+    ...opts,
+    onTelemetry: (e) => telemetryEvents.push(e),
+    onLint: (r) => lintResults.push(r),
+  })(api);
+
+  const makeCtx = (provider: string, modelId: string): OmpExtensionContext => ({
+    model: { provider, id: modelId },
+    hasUI: true,
+    ui: {
+      notify: (msg) => notifications.push(msg),
+      setStatus: (key, text) => statuses.set(key, text),
+    },
+    sessionManager: {
+      getBranch: () => persistedEntries,
+    },
+  });
+
+  const emit = async (event: string, payload: any, ctx: OmpExtensionContext) => {
+    let result: any;
+    for (const h of handlers.get(event) ?? []) {
+      const next = await h(payload, ctx);
+      if (next !== undefined) result = next;
+    }
+    return result;
+  };
+
+  return {
+    emit,
+    runCommand: (name: string, args: string, ctx: OmpExtensionContext) =>
+      commands.get(name)?.(args, ctx),
+    makeCtx,
+    warnings,
+    notifications,
+    statuses,
+    telemetryEvents,
+    lintResults,
+  };
+}
+
+describe("omp-extension: full OMP 19.4.8 lifecycle integration", () => {
+  test("Anthropic multi-turn lifecycle: static kernel injection, zero drift, prose lint -> next-turn K_retry, tool bypass, compaction reset", async () => {
+    const h = createTestOmpHarness();
+    const ctx = h.makeCtx("anthropic", "claude-opus-5-6");
+
+    await h.emit("session_start", { type: "session_start" }, ctx);
+
+    // 1. before_agent_start injects STATIC_IO_KERNEL once idempotently
+    const sys1 = await h.emit(
+      "before_agent_start",
+      { type: "before_agent_start", prompt: "fix retry", systemPrompt: ["Base OMP prompt"] },
+      ctx,
+    );
+    expect(sys1.systemPrompt).toHaveLength(2);
+    expect(sys1.systemPrompt[1]).toContain(STATIC_KERNEL_MARKER);
+
+    const sys2 = await h.emit(
+      "before_agent_start",
+      { type: "before_agent_start", prompt: "next", systemPrompt: sys1.systemPrompt },
+      ctx,
+    );
+    expect(sys2).toBeUndefined(); // idempotent!
+
+    // 2. Turn 1: User turn -> INBOUND_DIRECT_PULSE -> bad prose triggers next-turn K_retry
+    await h.emit(
+      "context",
+      { type: "context", messages: [{ role: "user", content: "fix retry.ts" }] },
+      ctx,
+    );
+    const req1 = await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "claude-opus-5-6",
+          system: [{ type: "text", text: sys1.systemPrompt.join("\n"), cache_control: { type: "ephemeral", ttl: "1h" } }],
+          messages: [{ role: "user", content: "fix retry.ts" }],
+        },
+      },
+      ctx,
+    );
+    expect(req1.messages[0].content[1].text).toBe(INBOUND_DIRECT_PULSE);
+
+    // Real OMP after_provider_response carries HTTP metadata (NOT usage)
+    await h.emit(
+      "after_provider_response",
+      { type: "after_provider_response", status: 200, headers: {}, requestId: "req_1" },
+      ctx,
+    );
+
+    // Real OMP message_end carries AssistantMessage.usage + assistant content
+    await h.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-opus-5-6",
+          content: [{ type: "text", text: "Understood. I will check retry.ts right away." }],
+          usage: { input: 200, output: 30, cacheRead: 0, cacheWrite: 12000, totalTokens: 12230 },
+        },
+      },
+      ctx,
+    );
+    expect(h.telemetryEvents).toHaveLength(1);
+    expect(h.telemetryEvents[0]?.status).toBe("COLD_OR_EPOCH_RESET");
+    expect(h.lintResults).toHaveLength(1);
+    expect(h.lintResults[0]?.passed).toBe(false);
+
+    // 3. Turn 2: Tool return receives OUTBOUND_PULSE + queued K_retry, with ZERO prefix mutation
+    await h.emit(
+      "context",
+      {
+        type: "context",
+        messages: [
+          { role: "user", content: "fix retry.ts" },
+          { role: "assistant", content: [{ type: "text", text: "Understood. I will check retry.ts right away." }] },
+          { role: "toolResult", content: [{ type: "text", text: "retry.ts contents" }] },
+        ],
+      },
+      ctx,
+    );
+    const req2 = await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "claude-opus-5-6",
+          system: [{ type: "text", text: sys1.systemPrompt.join("\n"), cache_control: { type: "ephemeral", ttl: "1h" } }],
+          messages: [
+            { role: "user", content: "fix retry.ts" },
+            { role: "assistant", content: [{ type: "text", text: "Understood. I will check retry.ts right away." }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "retry.ts contents" }] },
+          ],
+        },
+      },
+      ctx,
+    );
+    const tail2 = req2.messages[2].content[1].text as string;
+    expect(tail2).toContain(OUTBOUND_PULSE);
+    expect(tail2).toContain(`<${RETRY_TAG}>`);
+
+    // Assistant emits a toolCall alongside narration -> tool-call bypass must NOT lint!
+    await h.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-opus-5-6",
+          content: [
+            { type: "text", text: "Got it. Editing retry.ts." },
+            { type: "toolCall", id: "t2", name: "edit", arguments: {} },
+          ],
+          usage: { input: 80, output: 45, cacheRead: 12000, cacheWrite: 600, totalTokens: 12725 },
+        },
+      },
+      ctx,
+    );
+    expect(h.telemetryEvents).toHaveLength(2);
+    expect(h.telemetryEvents[1]?.status).toBe("OK_CACHE_HIT");
+    expect(h.telemetryEvents[1]?.diff).toBeNull();
+    expect(h.lintResults).toHaveLength(1); // skipped because of toolCall!
+
+    // 4. session.compacting returns Strip-to-Zero 5-slot prompt & session_compact resets epoch
+    const compactDirective = await h.emit(
+      "session.compacting",
+      { type: "session.compacting", sessionId: "s1", messages: [] },
+      ctx,
+    );
+    expect(compactDirective.prompt).toContain(`<${COMPACTION_TAG}>`);
+    await h.emit("session_compact", { type: "session_compact" }, ctx);
+
+    await h.runCommand("io-kernel", "status", ctx);
+    expect(h.notifications[0]).toContain("epoch=2");
+    expect(h.notifications[0]).toContain("http=200 req=req_1");
+  });
+
+  test("OpenAI Codex defaults to cache-safe retry-only pulses, injects Zone 4 on lint drift, and supports always mode", async () => {
+    // 1. Default retry-only mode: keeps input 100% untouched on clean turns (zero implicit prefix invalidation),
+    //    then injects Zone 4 + K_retry strictly when outbound lint detects a violation.
+    const hRetry = createTestOmpHarness();
+    const oaiCtx = hRetry.makeCtx("openai-codex", "gpt-5.6-luna");
+
+    await hRetry.emit("session_start", { type: "session_start" }, oaiCtx);
+    await hRetry.emit(
+      "context",
+      { type: "context", messages: [{ role: "user", content: "audit routes" }] },
+      oaiCtx,
+    );
+    const cleanRes = await hRetry.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "gpt-5.6-luna",
+          instructions: "sys",
+          input: [{ role: "user", content: "audit routes" }],
+        },
+      },
+      oaiCtx,
+    );
+    expect(cleanRes).toBeUndefined(); // input left 100% append-only!
+
+    // Assistant emits preamble filler -> queues K_retry for next turn
+    await hRetry.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "openai-codex",
+          model: "gpt-5.6-luna",
+          content: [{ type: "text", text: "Understood. I will audit routes now." }],
+          usage: { input: 6000, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 6020 },
+        },
+      },
+      oaiCtx,
+    );
+    expect(hRetry.lintResults[0]?.passed).toBe(false);
+
+    // Next turn MUST inject Zone 4 + K_retry to self-correct drift
+    await hRetry.emit(
+      "context",
+      {
+        type: "context",
+        messages: [
+          { role: "user", content: "audit routes" },
+          { role: "user", content: "next" },
+        ],
+      },
+      oaiCtx,
+    );
+    const correctedRes = await hRetry.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "gpt-5.6-luna",
+          instructions: "sys",
+          input: [
+            { role: "user", content: "audit routes" },
+            { role: "user", content: "next" },
+          ],
+        },
+      },
+      oaiCtx,
+    );
+    expect(correctedRes.input[1].content[1].text).toContain(`<${RETRY_TAG}>`);
+
+    // 2. Explicit openaiPulseMode: "always" still patches every turn cleanly with zero prefix drift
+    const h = createTestOmpHarness({ openaiPulseMode: "always" });
+    await h.emit("session_start", { type: "session_start" }, oaiCtx);
+
+    await h.emit(
+      "context",
+      { type: "context", messages: [{ role: "user", content: "audit routes" }] },
+      oaiCtx,
+    );
+    const r1 = await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "gpt-5.6-luna",
+          instructions: "sys",
+          input: [{ role: "user", content: "audit routes" }],
+        },
+      },
+      oaiCtx,
+    );
+    expect(r1.input[0].content[1].text).toContain(PULSE_SENTINEL);
+    await h.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "openai-codex",
+          model: "gpt-5.6-luna",
+          content: [{ type: "toolCall", id: "c1", name: "grep", arguments: {} }],
+          usage: { input: 6000, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 6050 },
+        },
+      },
+      oaiCtx,
+    );
+
+    // Tool return pushes ephemeral developer item -> zero prefix mutation!
+    await h.emit(
+      "context",
+      {
+        type: "context",
+        messages: [
+          { role: "user", content: "audit routes" },
+          { role: "toolResult", content: [{ type: "text", text: "4 matches" }] },
+        ],
+      },
+      oaiCtx,
+    );
+    const r2 = await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "gpt-5.6-luna",
+          instructions: "sys",
+          input: [
+            { role: "user", content: "audit routes" },
+            { type: "function_call_output", call_id: "c1", output: "4 matches" },
+          ],
+        },
+      },
+      oaiCtx,
+    );
+    expect(r2.input[2].role).toBe("developer");
+    await h.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "openai-codex",
+          model: "gpt-5.6-luna",
+          content: [
+            {
+              type: "text",
+              text: "Leaving `build/` untouched, I found 4 tracked callers via `git grep`; untracked files stay unchecked.",
+            },
+          ],
+          usage: { input: 500, output: 40, cacheRead: 5800, cacheWrite: 0, totalTokens: 6340 },
+        },
+      },
+      oaiCtx,
+    );
+
+    expect(h.telemetryEvents[1]?.status).toBe("OK_CACHE_HIT");
+    expect(h.telemetryEvents[1]?.diff).toBeNull();
+    expect(h.telemetryEvents[1]?.usage.cache_hit_ratio).toBeCloseTo(5800 / 6300, 6);
+    expect(h.lintResults[0]?.passed).toBe(true);
+    expect(h.warnings).toHaveLength(0);
+
+    // Unsupported provider (Gemini / Antigravity) passes through untouched
+    const geminiCtx = h.makeCtx("gemini", "gemini-4-pro");
+    expect(
+      await h.emit(
+        "before_agent_start",
+        { type: "before_agent_start", prompt: "hi", systemPrompt: ["base"] },
+        geminiCtx,
+      ),
+    ).toBeUndefined();
+    await h.emit(
+      "context",
+      { type: "context", messages: [{ role: "user", content: "hi" }] },
+      geminiCtx,
+    );
+    expect(
+      await h.emit(
+        "before_provider_request",
+        {
+          type: "before_provider_request",
+          payload: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+        },
+        geminiCtx,
+      ),
+    ).toBeUndefined();
+  });
+});
