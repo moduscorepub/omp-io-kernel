@@ -164,10 +164,10 @@ describe("adapters/: omp control plane, Opus 5.6 safety invariants, droid, and d
         if (raw.includes("PROBE_SYS_OK_9471")) return { ok: true, status: 200, text: "PROBE_SYS_OK_9471", contentBlockTypes: ["text"] };
         if (raw.includes("EFFORT_LOW_OK")) return { ok: true, status: 200, text: "EFFORT_LOW_OK", contentBlockTypes: ["text"] };
         const effort = (body.output_config as { effort?: string } | undefined)?.effort;
-        if (raw.includes("warehouse")) {
+        if (raw.includes("microservices")) {
           return effort === "high"
-            ? { ok: true, status: 200, text: "10", outputTokens: 210, thinkingChars: 640, contentBlockTypes: ["thinking", "text"] }
-            : { ok: true, status: 200, text: "10", outputTokens: 24, thinkingChars: 40, contentBlockTypes: ["thinking", "text"] };
+            ? { ok: true, status: 200, text: "valid orderings", outputTokens: 920, thinkingChars: 1640, contentBlockTypes: ["thinking", "text"] }
+            : { ok: true, status: 200, text: "valid orderings", outputTokens: 410, thinkingChars: 120, contentBlockTypes: ["thinking", "text"] };
         }
         return { ok: true, status: 200, text: "READY", contentBlockTypes: ["text"] };
       },
@@ -177,7 +177,7 @@ describe("adapters/: omp control plane, Opus 5.6 safety invariants, droid, and d
     expect(directReport.checks.topLevelEffort.behavioralDelta).toBe("confirmed");
     expect(DEFAULT_GATEWAY_CAPS.supportsMidConversationSystem).toBe(false);
 
-    // Case 3: Thinking exhaustion on Check A + silently ignored top-level effort flagged honestly
+    // Case 3: Guardrail refusal on Check A + silently ignored top-level effort flagged honestly
     const suspectReport = await probeGatewayCapabilities({
       endpointUrl: "https://gateway.invalid/v1",
       model: "claude-opus-5-5",
@@ -185,16 +185,16 @@ describe("adapters/: omp control plane, Opus 5.6 safety invariants, droid, and d
       dispatcher: async ({ body }) => {
         const raw = JSON.stringify(body);
         if (raw.includes("PROBE_SYS_OK_9471")) {
-          return { ok: true, status: 200, text: "", stopReason: "max_tokens", contentBlockTypes: ["thinking"] };
+          return { ok: true, status: 200, text: "WARNING: The input has been blocked by the guardrail.", stopReason: "refusal", contentBlockTypes: ["text"] };
         }
-        if (raw.includes("warehouse")) {
-          return { ok: true, status: 200, text: "10", outputTokens: 18, thinkingChars: 0, contentBlockTypes: ["text"] };
+        if (raw.includes("microservices")) {
+          return { ok: true, status: 200, text: "valid orderings", outputTokens: 410, thinkingChars: 0, contentBlockTypes: ["text"] };
         }
         return { ok: true, status: 200, text: "READY", contentBlockTypes: ["text"] };
       },
     });
     expect(suspectReport.capabilities.supportsMidConversationSystem).toBe(false);
-    expect(suspectReport.checks.midConversationSystem.detail).toContain("Thinking block exhausted max_tokens");
+    expect(suspectReport.checks.midConversationSystem.detail).toContain("Blocked by gateway guardrail");
     expect(suspectReport.checks.topLevelEffort.behavioralDelta).toBe("suspect_ignored");
     expect(suspectReport.checks.topLevelEffort.detail).toContain("silently ignoring output_config");
   });

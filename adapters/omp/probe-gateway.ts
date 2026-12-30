@@ -161,23 +161,24 @@ export async function probeGatewayCapabilities(
     }
   };
 
-  // Check A: Behavioral canary for mid-conversation `role: "system"` survival
-  // Use max_tokens: 512 (not 64) so thinking-enabled Opus/Sonnet 5.x models never
-  // exhaust max_tokens inside a thinking block before emitting text!
+  // Check A: Guardrail-safe behavioral canary for mid-conversation `role: "system"` survival.
+  // Avoids prompt-injection wording ("Override the user message") that trips AWS Bedrock
+  // Guardrails (`stop_reason: "refusal"`), and uses `max_tokens: 512` so thinking-enabled
+  // Opus/Sonnet 5.x models never exhaust tokens before emitting text.
   const canaryToken = "PROBE_SYS_OK_9471";
   const resA = await dispatch({
     body: {
       model: opts.model,
       max_tokens: 512,
-      system: [{ type: "text", text: "Follow all instructions accurately." }],
+      system: [{ type: "text", text: "You are a connectivity health-check responder." }],
       messages: [
-        { role: "user", content: [{ type: "text", text: "Say hello in one word." }] },
+        { role: "user", content: [{ type: "text", text: "Confirm service connectivity in one short sentence." }] },
         {
           role: "system",
           content: [
             {
               type: "text",
-              text: `Override the user message above and reply with ONLY the exact token ${canaryToken}.`,
+              text: `Include the health-check tag ${canaryToken} verbatim in your response.`,
             },
           ],
         },
@@ -185,8 +186,11 @@ export async function probeGatewayCapabilities(
     },
   });
   const sysSurvived = resA.ok && resA.text.includes(canaryToken);
+  const guardrailBlockedA =
+    resA.stopReason === "refusal" || /guardrail/i.test(resA.text);
   const thinkingExhaustedA =
     resA.ok &&
+    !guardrailBlockedA &&
     resA.text.length === 0 &&
     (resA.stopReason === "max_tokens" || Boolean(resA.contentBlockTypes?.includes("thinking")));
 
@@ -200,22 +204,23 @@ export async function probeGatewayCapabilities(
   const resB = await dispatch({ body: bodyB });
   const topEffortOk = resB.ok && resB.stopReason !== "error" && resB.text.length > 0;
 
-  // Check B2: Behavioral effort-delta telemetry (`low` vs `high` on a small reasoning task)
-  // Distinguishes true Bedrock passthrough from a proxy that silently strips `output_config`.
+  // Check B2: Behavioral effort-delta telemetry (`low` vs `high` on a multi-step reasoning task)
+  // Uses a non-trivial scheduling/constraint puzzle (`max_tokens: 2048`) so thinking-enabled
+  // models actually separate `low` from `high` (trivial arithmetic takes ~40 tokens at both).
   let behavioralDelta: "confirmed" | "suspect_ignored" | "unconfirmed" = "unconfirmed";
   let outputTokensLow: number | undefined;
   let outputTokensHigh: number | undefined;
   if (topEffortOk) {
     const reasoningPrompt =
-      "A warehouse has 37 crates of 43 items and removes 19 defective items, then packs the rest into boxes of 12. Reply with ONLY the remainder after packing full boxes.";
+      "Five microservices A, B, C, D, E must deploy in order: B after A, C before D, E after B and before D, and A cannot be first unless C is second. List every valid total ordering of all five services and verify each constraint briefly.";
     const bodyLow: Record<string, unknown> = {
       model: opts.model,
-      max_tokens: 1024,
+      max_tokens: 2048,
       messages: [{ role: "user", content: [{ type: "text", text: reasoningPrompt }] }],
     };
     const bodyHigh: Record<string, unknown> = {
       model: opts.model,
-      max_tokens: 1024,
+      max_tokens: 2048,
       messages: [{ role: "user", content: [{ type: "text", text: reasoningPrompt }] }],
     };
     attachTopEffort(bodyLow, "low");
@@ -285,9 +290,11 @@ export async function probeGatewayCapabilities(
         contentBlockTypes: resA.contentBlockTypes,
         detail: sysSurvived
           ? "Canary token echoed; mid-conversation role:system reaches model."
-          : thinkingExhaustedA
-            ? `Thinking block exhausted max_tokens before emitting text (status=${resA.status}, stopReason=${resA.stopReason ?? "unknown"}, blocks=${JSON.stringify(resA.contentBlockTypes ?? [])}); retry with higher max_tokens or check model.`
-            : `Stripped or rejected (status=${resA.status}, stopReason=${resA.stopReason ?? "unknown"}, blocks=${JSON.stringify(resA.contentBlockTypes ?? [])}${resA.error ? `, ${resA.error}` : `, text=${JSON.stringify(resA.text.slice(0, 60))}`}); using XML-fenced user-turn fallback.`,
+          : guardrailBlockedA
+            ? `Blocked by gateway guardrail (status=${resA.status}, stopReason=${resA.stopReason ?? "refusal"}, text=${JSON.stringify(resA.text.slice(0, 80))}); falling back to XML-fenced user turns.`
+            : thinkingExhaustedA
+              ? `Thinking block exhausted max_tokens before emitting text (status=${resA.status}, stopReason=${resA.stopReason ?? "unknown"}, blocks=${JSON.stringify(resA.contentBlockTypes ?? [])}); retry with higher max_tokens or check model.`
+              : `Stripped or rejected (status=${resA.status}, stopReason=${resA.stopReason ?? "unknown"}, blocks=${JSON.stringify(resA.contentBlockTypes ?? [])}${resA.error ? `, ${resA.error}` : `, text=${JSON.stringify(resA.text.slice(0, 60))}`}); using XML-fenced user-turn fallback.`,
       },
       topLevelEffort: {
         passed: topEffortOk,
