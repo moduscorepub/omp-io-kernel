@@ -1,99 +1,96 @@
-# Unified IO-Kernel Architecture Spec (`omp-io-kernel`)
+# Unified IO-Kernel Behavioral Runtime & Wire Architecture Spec (`omp-io-kernel`)
 
-## 1. Scope & Supported Providers
+## 1. Scope & Architecture
 
-`omp-io-kernel` merges the I/O Compilation Protocol, Split-Tier Tail-Pinned Ephemeral Wire Injection, Sawtooth Epoch Compaction, Prefix-Mutation Telemetry, Deterministic Markdown Prose Linting, Non-Blocking Stream Gating, and native `omp/19.4.8` extension integration into one zero-dependency TypeScript package.
+`omp-io-kernel` compiles one transport-agnostic behavioral runtime (`core/`) into three thin target adapters (`adapters/omp/`, `adapters/droid/`, `adapters/devin/`) while preserving frozen wire/cache plumbing (`src/wire-projection.ts`, `src/idle-fold.ts`, `src/telemetry.ts`).
 
-Supported provider families (strictly two; Gemini is excluded from types, wire patching, telemetry, and epoch compaction):
+### Supported Wire Providers (OMP Adapter)
 
-1. **Anthropic Messages API** (`anthropic`, `anthropic-messages`)
+1. **Anthropic Messages API / AWS Bedrock Gateways** (`anthropic`, `anthropic-messages`)
 2. **OpenAI Responses / Codex / Chat Completions API** (`openai`, `openai-codex`, `openai-responses`, `openai-codex-responses`, `openai-completions`)
 
 All other providers pass through `before_provider_request` untouched.
 
+### Target Failure Modes Eliminated
+
+1. Asking clarifying questions on terse workspace prompts without calling read/search/git tools first.
+2. Performative mid-turn narration (prompt recaps, plan announcements, pre-tool status prose).
+3. Abstract corporate-AI jargon replacing concrete artifacts (`file:line`, symbols, commands, exit codes).
+4. Unsolicited status reports (`### Summary`, `### What Changed`, `### Next Steps`), bold pseudo-headers (`**Still open:**`, `Two things to note:`), bold-lead bullet walls, and speculative caveat essays.
+5. Premature handoffs (`"you can run X next"`) and unverified code edits.
+
 ---
 
-## 2. System Topology (Four Wire Zones & Three Cache Anchors)
+## 2. Shared Behavioral Core (`core/`, Zero Runtime Dependencies)
 
-Every outbound LLM call inside an active epoch $E_k$ is assembled into four ordered zones:
+| Module | Responsibility |
+| :--- | :--- |
+| `core/contract.md` + `core/contract.ts` | Single source of truth (~590 est. tokens; strictly `<16 KiB` Devin auto-load cap) using concrete `Bad -> Good` contrast pairs plus mechanical bounce directives. |
+| `core/prefetch.ts` | Fast (`<150 ms`) read-only local snapshot (`branch`, `git status --short`, `git diff --stat`, last 3 commits, complete or recent file list, `package.json` scripts) formatted as `<workspace-snapshot>` for post-Zone-1 injection. |
+| `core/ledger.ts` | Session state machine tracking `literalUserGoal`, `dirtyFiles` (including OMP 19.4.8 `[path#HASH]` edit patch headers), normalized `(tool, args)` duplicate-failure hashes, benign fd-redirection stripping (`2>&1`, `>/dev/null`), masked verification-failure detection (`; echo exit=$?`), Droid pending-as-failure tracking, compaction `<goal-anchor>` serializer, and hard bounce caps (`MAX_BOUNCES_PER_TURN = 2`, `MAX_BOUNCES_PER_GATE = 1`). |
+| `core/noise-slicer.ts` | Deterministic stdout/stderr trimmer preserving exit code, head lines, regex-extracted error/stack/assertion/`file:line` frames, and tail lines while spilling full output to `/tmp/omp-out-<id>.log`. |
+| `core/de-slop.ts` | Deterministic Markdown-fence-aware detector for `UNSOLICITED_REPORT_HEADER` (including bold/colon pseudo-headers), `HANDOFF_OR_PERMISSION_CLOSER`, `PERFORMATIVE_NARRATION`, `CORPORATE_AI_JARGON`, `BOLD_BULLET_WALL` (`>= 2` bold-lead bullets on routine `<= 240`-word replies), plus `looksLikeClarifyingQuestion()`. |
+| `core/verifier.ts` | Stateless fresh-context adversarial verifier with strict JSON schema (`additionalProperties: false`, zero `nullable`), seeing ONLY `(literalUserPrompt, gitDiff, rawVerificationOutput, proposedFinalReply)`. Falls back cleanly on `schema_enforcement_failed`, Bedrock HTTP 400, and `refusal`. |
+
+---
+
+## 3. Mandatory Anthropic Opus 5.6 / Sonnet 5.6 & Gateway Safety Invariants
+
+1. **History Immutability Lock (`src/omp-extension.ts`, `adapters/omp/control-plane.ts`):**
+   Opus 5.6 and Sonnet 5.6 keep thinking enabled and return HTTP 400 (`"bound to a different conversation"`) if any prior committed assistant message carrying `thinking` / `redacted_thinking` blocks is edited or stripped. `stripTrivialAnthropicPreamble` defaults to `false` and is hard-locked off for `isImmutableHistoryModel(modelId)` and `messageHasThinkingBlocks(msg)`. Output cleanliness is enforced strictly via a bounded non-mutating low-effort rewrite bounce.
+2. **Strict-Output & Bedrock Resilience (`adapters/omp/control-plane.ts`, `core/verifier.ts`, `src/omp-extension.ts`):**
+   `classifyStopReason()` explicitly handles `"schema_enforcement_failed"`, `"refusal"`, `"aborted"`, `"error"`, and Bedrock HTTP 400 responses in `message_end`, `agent_end`, and `core/verifier.ts` without crashing, stalling, or triggering bounce loops.
+3. **Behavioral Gateway Capability Probing (`adapters/omp/probe-gateway.ts`):**
+   Enterprise proxies fronting AWS Bedrock often return HTTP 200 while silently stripping mid-conversation `role: "system"` frames or rejecting per-message `output_config.effort`. `probe-gateway.ts` tests actual model behavior across three probes and writes `gateway-caps.json`:
+   - If `supportsMidConversationSystem === false`: steering/snapshots/anchors are injected inside XML-fenced `<harness_steering>` blocks in Zone 4 (outside Zone 1 cache, automatically stripped by frozen `src/telemetry.ts`).
+   - If `supportsPerMessageEffort === false`: top-level `output_config.effort` is held strictly constant at `fixedSessionEffort` (defeating Opus 5.6's silent `medium` default without mutating top-level effort mid-session and busting the prompt cache).
+
+---
+
+## 4. Three Target Adapters
+
+| Target | Adapter Files | Enforcement Surface | Key Platform Quirks Handled |
+| :--- | :--- | :--- | :--- |
+| **`omp` (Gateway -> Bedrock or Direct)** | `adapters/omp/`, `src/omp-extension.ts`, `scripts/install.sh` | `before_agent_start`, `tool_call`, `tool_result`, `before_provider_request`, `assistant_message`, `message_end`, `agent_end` (`pi.sendMessage(..., { deliverAs: "nextTurn", triggerTurn: true })`) | Frozen `wire-projection.ts` / `idle-fold.ts` / `telemetry.ts`; Zone 1 placement before `<memories>`; Opus 5.6 immutability lock; gateway capability fallback. |
+| **Factory Droid (Direct)** | `adapters/droid/`, `scripts/install-droid.ts` | Consolidated `hooks.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SubagentStop`, `PreCompact`), `.factory/droids/verifier.md`, `AGENTS.md` | Warns on same-directory `settings.json` hook event replacement; tracks pending `Execute` hashes in `PreToolUse` because Droid omits `PostToolUse` on failed `Execute` calls; blocks via exit code `2` / `onFailure: "block"`; ignores user-aborted stops. |
+| **Devin (Direct)** | `adapters/devin/`, `scripts/install-devin.ts` | Repo-root `AGENTS.md` (+ optional `~/.config/devin/AGENTS.md`) + standalone `.agents/skills/execution-rigor/SKILL.md` | Asserts `AGENTS.md` fits strictly under Devin's 16 KiB (`16,384` byte) auto-load cap; standalone `SKILL.md` needs no plugin manifest; pairs with Devin Review Auto-Fix. |
+
+---
+
+## 5. Frozen Four-Zone Wire Topology & Cache Plumbing
+
+The three frozen modules (`src/wire-projection.ts`, `src/idle-fold.ts`, `src/telemetry.ts`) preserve byte-identical caching across all turns:
 
 | Zone | Contents | Persisted? | Cache Treatment |
 | :--- | :--- | :--- | :--- |
-| **Zone 1 (Anchor 1 — Static)** | Base system prompt + Tier 0 Static IO-Kernel (`§1`, `§1B`, `§2`, `§3`, ~1,070 est. tokens, inserted strictly before `<memories>`/`<project-context>`) + sorted tool schemas | Static config | Single shared long-TTL breakpoint (`1h` Anthropic on `system[last]` when cacheable `system` blocks exist else `tools[last]`, per Anthropic `tools -> system -> messages` prefix order; `12h` / `24h` OpenAI developer/prompt-cache key). Never mutates mid-session. |
-| **Zone 2 (Anchor 2 — Epoch Seed)** | Frozen Epoch $E_k$ 5-slot Capsule + ack + clean retained tail (stripped of provider-signed thinking blocks) | Yes (immutable in $E_k$) | Pinned once per epoch rollover (`1h` Anthropic; `30m` OpenAI). Guarantees fallback cache hit if a dense turn exceeds Anthropic's 20-block lookback window. |
-| **Zone 3 (Anchor 3 — Stable Frontier)** | Append-only canonical history of $E_k$ through current `User_T` or `ToolResult_k` | Yes (verbatim) | Moving explicit breakpoint (`5m` Anthropic on last non-thinking block before Zone 4; append-only OpenAI prefix). All historical bare-string user messages are normalized to block arrays on Anthropic to prevent Turn $T \to T+1$ shape drift. |
-| **Zone 4 (Ephemeral Tail)** | Phase-aware recency pulse (`INBOUND_DIRECT_PULSE` or `OUTBOUND_PULSE`) + optional one-turn `K_retry` | No (wire-only) | Strictly uncached (no `cache_control`), tagged with `PULSE_SENTINEL` (`<!--omp:io-pulse-->`). Stripped automatically on the next turn because it never enters `SessionManager` or `CanonicalStore`. |
+| **Zone 1 (Anchor 1 — Static)** | Base system prompt + `BEHAVIORAL_CONTRACT` (~590 est. tokens, inserted strictly before `<memories>`/`<project-context>`) + sorted tool schemas | Static config | Single shared long-TTL breakpoint (`1h` Anthropic on `system[last]` else `tools[last]`; immutable across session). |
+| **Zone 2 (Anchor 2 — Epoch Seed)** | Optional Epoch $E_k$ 5-slot Capsule + retained tail | Immutable in $E_k$ | Pinned once per epoch rollover (`1h` Anthropic). |
+| **Zone 3 (Anchor 3 — Stable Frontier)** | Append-only canonical history through `User_T` / `ToolResult_k` (plus TTL-expired cold-cache idle folding on Anthropic via `src/idle-fold.ts`) | Verbatim | Moving explicit `BP_STABLE` (`5m` Anthropic on final cacheable block; append-only OpenAI input). |
+| **Zone 4 (Ephemeral Tail)** | Phase-aware `INBOUND_DIRECT_PULSE` or `OUTBOUND_PULSE` + `<workspace-snapshot>` / `<goal-anchor>` / `K_retry` (wire-only) | Never persisted | Strictly uncached; stripped automatically before next-turn prefix framing via `PULSE_SENTINEL`. |
 
 ---
 
-## 3. Resolution Matrix for All 9 Cross-Document Seams & Defects
+## 6. Meta-Harness Evaluation & Package Layout
 
-| # | Seam / Defect | Resolution in `omp-io-kernel` | Module(s) |
-| :--- | :--- | :--- | :--- |
-| **1** | Divergent sentinel vocabularies (`<!--omp:io-pulse-->` vs `<harness_io_kernel>` / `<harness_io_kernel_retry>`) | Unified `PULSE_SENTINEL`, `KERNEL_TAG`, and `RETRY_TAG` constants plus shared `isEphemeralText()` / `stripEphemeralBlock()` helpers used identically by wire projection, stream retry, and telemetry. | `protocol.ts`, `wire-projection.ts`, `telemetry.ts` |
-| **2** | Dead Gemini branch + OpenAI inclusive-token double-counting + `after_provider_response` usage mismatch | Removed Gemini completely. Fixed `normalizeUsage()` so Anthropic sums exclusive buckets (`read + creation + input`), OpenAI derives uncached by subtraction (`max(0, total - read - creation)`), and OMP's normalized `AssistantMessage.usage` (`input`, `cacheRead`, `cacheWrite`) is read on `message_end` while `after_provider_response` tracks HTTP status/headers/requestId. | `telemetry.ts`, `omp-extension.ts` |
-| **3** | `CacheTelemetryProbe` omitted `"gemini"` (now intentionally removed) and misclassified OpenAI trailing ephemeral `developer` messages pushed on tool returns as `PREFIX_MUTATION` | `Provider = "anthropic" \| "openai"`. `buildPrefixFrame()` strips trailing ephemeral blocks inside `messages[last]` **and** trailing standalone ephemeral `developer` messages/items tagged with any registered sentinel before byte-framing. | `telemetry.ts`, `wire-projection.ts` |
-| **4** | Bare-string `User_T` converted to a 2-block array on Turn $T$ reverted to a bare string on Turn $T+1$ (content-shape drift) | `patchAnthropicPayload()` normalizes **every** bare-string `user` message across `messages[0..last]` into `[{ type: "text", text }]` identically on every turn, guaranteeing byte-identical prefix serialization across turns. `patchOpenAIPayload()` applies the same uniform array normalization to `messages` / `input` user entries. | `wire-projection.ts` |
-| **5** | Zero-tool turns (`last.role === "user"`) only injected `INBOUND_PULSE`, leaving direct non-tool answers without `OUTBOUND_PULSE` | `detectPhase()` distinguishes `"user_turn"` vs `"tool_return"` vs `"skip"`. On `"user_turn"`, Zone 4 injects `INBOUND_DIRECT_PULSE` (~56 tokens): enforces §1–§1B before tool calls **and** §2–§3 if replying directly without tools. On `"tool_return"`, Zone 4 injects focused `OUTBOUND_PULSE` (~44 tokens). | `protocol.ts`, `wire-projection.ts` |
-| **6** | Anthropic 4-breakpoint ceiling exhausted by placing separate breakpoints on `system` + `tools` + `Anchor 2` + `Anchor 3`, leaving 0 slots for mid-turn >20-block lookback guard and risking TTL order violation (`1h` after `5m`) | `patchAnthropicPayload()` and `projectEpochTurnAnthropic()` share **1 static Anchor 1 breakpoint** (on the last cacheable `system` block if present, else `tools[last]`), leaving 3 slots for `Anchor 2` (optional epoch seed), `Anchor 3` (`BP_STABLE`), and 1 spare mid-turn lookback anchor when a turn exceeds 18 blocks. `enforceAnthropicTtlOrder()` guarantees `1h` never appears after `5m` and never places `cache_control` on non-cacheable or empty blocks. | `wire-projection.ts`, `epoch.ts` |
-| **7** | Split linter logic between Doc 6 (`prose-linter.ts`) and Doc 7 (`outboundLinter.ts`) | Merged into one `src/linter.ts`: single-pass O(n) Markdown line scanner + `Intl.Segmenter("en", { granularity: "sentence" })` with abbreviation merge + O(n) paren depth stack (`nested_parenthetical`, `mid_clause_parenthetical`, `mid_clause_dash_pair`, `stacked_interruptions`) + `subject_reset_run` + `CAUSAL_GLUE_RE` exemption on `short_sentence_run` and `low_avg_sentence_length` + `buildRetryKernel()`. | `linter.ts` |
-| **8** | Doc 6 `FENCE_RE` toggled `inFence` without matching fence char/length, and `stacked_interruptions` suppressed duplicates per paragraph instead of per sentence | Fence tracker records `{ char: "`" \| "~", len: number }` and only closes on a matching char of length $\ge$ opening length with no info string. `stacked_interruptions` tracks violations per sentence (`sentenceHadCenterEmbed`). | `linter.ts` |
-| **9** | Doc 7 `streamGate.ts` cleared the preamble gate early on `# Heading\n` (zero prose extracted) and re-ran `checkPreamblePrefix` on every delta in `buffered-retry` mode | `inspectStreamingPrefix()` returns `"pending" \| "clean" \| "violation"` — staying `"pending"` while only non-prose lines (headings, blank lines, open fences) have streamed, and running the check **once** per attempt once real prose crosses `preambleBufferChars` or hits a real sentence terminator. | `linter.ts`, `stream-gate.ts` |
-
----
-
-## 4. Exact OMP 19.4.8 Runtime Grounding
-
-Verified against `omp` (`omp/19.4.8`), `@oh-my-pi/pi-coding-agent`, and `~/.omp/agent/config.yml`:
-
-- **Tier 0 Injection:** `~/.omp/agent/config.yml` disables `agents-md` and `native` discovery providers, so `omp-extension.ts` injects the 100% static, immutable `STATIC_IO_KERNEL` (~1,070 est. tokens) via `before_agent_start` strictly **before** OMP's dynamic `<memories>` / `<project-context>` blocks (matching OMP's `Cs()` static system breakpoint placement, with an idempotent guard so it is never duplicated or mutated across turns).
-- **Provider Request Hook & Cold-Cache Idle Fold:** `omp/19.4.8` awaits `before_provider_request` and honors the returned replacement payload across Anthropic Messages, OpenAI Responses, OpenAI Codex Responses, and OpenAI Chat Completions. On Anthropic, `AnthropicIdleFolder` (`src/idle-fold.ts`) infers active cache TTL (`5m` vs `1h`) directly from incoming breakpoints, never folds while warm, and folds older bulky `tool_result` + expired `thinking` blocks only after cache expiry while persisting a lightweight `(cutoffIndex, rawPrefixHash)` marker so warm follow-ups (including across `omp -c`/`omp -r` restarts) replay byte-identical prefixes.
-- **Provider Cache-Physics Asymmetry (Measured Live):**
-  - **Anthropic:** Explicit `cache_control` (`BP_STABLE`, pinned on the last cacheable block skipping `thinking`, `redacted_thinking`, `fallback`, `tool_addition`, `tool_removal`, and empty `text`, while respecting zero-breakpoint `dropCacheControl` retries) places a hard cache cut strictly before Zone 4, so per-turn Zone 4 pulses incur **0 tokens of prefix invalidation**. `buildPrefixFrame` excludes Anthropic's volatile `system[0]` billing header (`x-anthropic-billing-header:`) and static `cache_control` markers while byte-checking `system[1..N]`, `tools`, and `messages`. `assistant_message` strips unambiguous punctuation-delimited fillers strictly on Anthropic non-tool replies before `SessionManager` commit.
-  - **OpenAI / Codex:** Automatic implicit prefix caching lacks a pre-tail `cache_control` breakpoint and chains `input` server-side via `previous_response_id`. Injecting ephemeral Zone 4 pulses on every turn bakes Zone 4 into Turn $T$'s cached chain and causes a warm-cache drop when Turn $T+1$ replays clean history. Therefore `omp-extension.ts` defaults to `openaiPulseMode: "retry-only"` on OpenAI (Tier 0 static kernel in Zone 1 + 100% append-only `input` on clean turns + closed-loop Zone 4 `K_retry` injection strictly on lint drift), while `buildPrefixFrame` verifies static `instructions` + `tools` across `previous_response_id` incremental deltas and retains `prevFullFrame` for full resends after chain expiry.
-- **Provider Response vs. Usage Hooks:** `after_provider_response` fires on HTTP headers (`status`, `headers`, `requestId`) before stream consumption; normalized token/cache usage (`Usage: { input, output, cacheRead, cacheWrite, totalTokens, cttl, cost }`) arrives on `message_end` (`event.message.role === "assistant"`). Aborted/errored/zero-token assistant messages are discarded via `probe.discardPending()`, and mid-session provider switches automatically advance the telemetry epoch.
-- **Compaction Hooks & Standalone SDK Modules:** `session.compacting` injects the 5-slot Strip-to-Zero Epoch Capsule schema on OMP's LLM-summary compaction fallback; `session_compact`, `session_start`, `session_switch`, and `session_branch` call `probe.markCompactionEpoch()`. `src/epoch.ts` and `src/stream-gate.ts` remain standalone library exports (`omp-io-kernel/epoch`, `omp-io-kernel/stream-gate`) and are intentionally unwired in `omp-extension.ts` because OMP natively owns compaction/artifact spilling and exposes no pre-TUI SSE delta hook.
-
----
-
-## 5. Break-Even Compaction Math
-
-Inside Epoch $E_k$, rolling over from high watermark $W_{\text{high}}$ to post-compaction watermark $W_{\text{low}}$ via a warm cache-forked summary call saves spend whenever post-compaction runway $N$ satisfies:
-
-$$N_{\min} > \frac{w \cdot W_{\text{low}} + r \cdot W_{\text{high}} + \rho_{\text{out}} \cdot O_{\text{cap}}}{r \cdot (W_{\text{high}} - W_{\text{low}})}$$
-
-where $r$ is the cache-read multiplier ($0.10$ Anthropic; $0.10\text{–}0.25$ OpenAI), $w$ is the cache-write multiplier ($1.25$ Anthropic 5m; $2.0$ Anthropic 1h; $1.0\text{–}2.5$ OpenAI), $O_{\text{cap}}$ is optional capsule output tokens (default $0$ for pure input-only break-even, matching Doc 5's $N_{\min} \approx 2.5$ turns at $W_{\text{high}}=120\text{k}, W_{\text{low}}=12\text{k}, r=0.1, w=1.25$), and $\rho_{\text{out}}$ is output-to-input price ratio (e.g., $5.0$).
-
----
-
-## 6. Package Layout
+Offline mining (`scripts/mine-failures.ts`) and live Anthropic Opus 5.6 evolutionary evaluation (`scripts/meta-harness-eval.ts`, `evals/tasks.ts`: 8 train + 4 strictly held-out sandbox tasks) live strictly outside the enterprise install payload, with raw traces gitignored (`evals/runs/`, `evals/sandboxes/`, `evals/mined-*.json`).
 
 ```text
 omp-io-kernel/
-├── SPEC.md
-├── package.json
-├── tsconfig.json
+├── core/                  # Transport-agnostic behavioral runtime (zero external deps)
+├── adapters/
+│   ├── omp/               # Anthropic 2026 control plane & gateway capability probe
+│   ├── droid/             # Factory Droid hook runner & hooks.json/verifier.md/AGENTS.md generator
+│   └── devin/             # Devin AGENTS.md (<16 KiB) & .agents/skills/execution-rigor/SKILL.md generator
 ├── src/
-│   ├── index.ts            # Public barrel exports
-│   ├── protocol.ts         # Tier 0 Static IO-Kernel (~1,070 tok), anchored sentinels, pulses, retry builder
-│   ├── linter.ts           # Merged O(n) Markdown-safe prose linter + 3-state streaming prefix gate
-│   ├── wire-projection.ts  # Anthropic & OpenAI 4-zone wire patching, shape normalization, 4-BP & TTL guard
-│   ├── telemetry.ts        # CacheTelemetryProbe (Anthropic/OpenAI/OMP usage + append-only byte-frame diff)
-│   ├── idle-fold.ts        # TTL-aware Anthropic cold-cache idle folder with sticky persisted prefix hash
-│   ├── omp-extension.ts    # Native omp/19.4.8 ExtensionFactory + /io-kernel command
-│   ├── stream-gate.ts      # Standalone SDK export (unwired in omp-extension.ts)
-│   └── epoch.ts            # Standalone SDK export (unwired in omp-extension.ts)
-├── scripts/
-│   ├── install.sh                 # Portable ~/.omp/agent extension wrapper + config.yml installer
-│   ├── audit-session-telemetry.ts # Read-only $0 offline corpus telemetry & kill-test auditor
-│   ├── bench-micro.ts             # Reproducible local CPU microbenchmarks
-│   └── bench-live-ab.ts           # Controlled multi-turn live A/B benchmark harness
-└── tests/
-    ├── linter.test.ts          # Benchmark passages + fence/paren/causal/FP/streaming edge cases
-    ├── stream-gate.test.ts     # Standalone stream-gate unit tests
-    ├── wire-projection.test.ts # Anthropic 4-BP/TTL/mixed-block/zero-cache/prompt-safety, OpenAI Responses+Chat
-    ├── telemetry.test.ts       # Multi-provider math, byte-offset diff, static BP/chain/switch/abort handling
-    ├── idle-fold.test.ts       # TTL inference, warm guard, cold fold, sticky replay, restart persistence
-    ├── epoch.test.ts           # Standalone epoch SDK unit tests
-    └── omp-extension.test.ts   # End-to-end OMP lifecycle round-trip across Anthropic & OpenAI multi-turn loops
+│   ├── omp-extension.ts   # Native omp/19.4.8 ExtensionFactory + /io-kernel command
+│   ├── protocol.ts        # Static contract bridge, Zone 4 pulses, anchored sentinels, retry builder
+│   ├── linter.ts          # O(n) Markdown-safe prose linter + core/de-slop integration
+│   ├── wire-projection.ts # FROZEN: 4-zone Anthropic & OpenAI wire patching + 4-BP/TTL guard
+│   ├── idle-fold.ts       # FROZEN: TTL-aware Anthropic cold-cache idle folding
+│   ├── telemetry.ts       # FROZEN: Multi-provider usage math & append-only byte-frame diff
+│   ├── stream-gate.ts     # Standalone SDK export
+│   └── epoch.ts           # Standalone SDK export
+├── scripts/               # Installers (omp/droid/devin), offline miner, Meta-Harness eval runner
+├── evals/                 # Sanitized 12-task benchmark + held-out eyeball-report.md (raw runs gitignored)
+└── tests/                 # 64 tests across 9 files + 2,000-iter randomized wire & immutability fuzzing
 ```

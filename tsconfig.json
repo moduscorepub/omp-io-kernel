@@ -13,5 +13,5 @@
     "resolveJsonModule": true,
     "isolatedModules": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts"]
+  "include": ["core/**/*.ts", "adapters/**/*.ts", "src/**/*.ts", "tests/**/*.ts"]
 }

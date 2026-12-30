@@ -6,3 +6,8 @@ coverage/
 *.jsonl
 .env
 .env.*
+gateway-caps.json
+evals/runs/
+evals/sandboxes/
+evals/mined-*.json
+

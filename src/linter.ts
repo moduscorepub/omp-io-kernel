@@ -7,12 +7,14 @@
  * while fixing nested fence toggling, paragraph-scoped stacked-interruption suppression,
  * and leading-heading streaming bypasses.
  */
+import { detectClaudeIsm, type DeSlopCode } from "../core/de-slop";
 import { formatRetryTail } from "./protocol";
 
 export type LintCode =
   | "PREAMBLE_FILLER"
   | "CENTER_EMBEDDING"
-  | "CHOPPY_FLAT_BURST";
+  | "CHOPPY_FLAT_BURST"
+  | DeSlopCode;
 
 export interface LintViolation {
   code: LintCode;
@@ -465,6 +467,12 @@ function checkCenterEmbedding(
           const inside = sentence.slice(topStart + 1, i);
           const insideWords = countWords(inside);
           const afterWords = countWords(sentence.slice(i + 1));
+          // Exempt compact verification / metric tuples like "(2/2, exit 0)" or "(1 test, exit 0)"
+          const isCompactMetricTuple =
+            inside.length <= 32 &&
+            /^(?:\d+(?:\/\d+)?(?:\s+(?:tests?|pass(?:ed|ing)?|fail(?:ed)?|files?|ms|s))?)(?:\s*,\s*(?:exit(?:\s+code)?\s+\d+|\d+\s+(?:pass|fail)(?:ed)?|[\d.]+\s*(?:ms|s)))*$/i.test(
+              inside.trim(),
+            );
 
           if (maxDepth > 1) {
             sentenceFlagged = true;
@@ -477,7 +485,7 @@ function checkCenterEmbedding(
               fixDirective:
                 "Eliminate nested parentheticals and rewrite as strictly right-branching prose.",
             });
-          } else if (beforeWords >= 2 && afterWords >= cfg.minTrailingWords) {
+          } else if (!isCompactMetricTuple && beforeWords >= 2 && afterWords >= cfg.minTrailingWords) {
             midClauseCount++;
             if (insideWords >= cfg.minEmbeddedWords) {
               sentenceFlagged = true;
@@ -567,6 +575,19 @@ export function lintOutboundProse(
     for (const s of sentences) {
       checkCenterEmbedding(s, p, cfg, violations);
     }
+  }
+
+  // Retargeted Claude-ism & premature-handoff detectors from core/de-slop.ts
+  const deSlop = detectClaudeIsm(markdown);
+  for (const dv of deSlop.violations) {
+    violations.push({
+      code: dv.code,
+      subtype: dv.code.toLowerCase(),
+      paragraphIndex: 0,
+      excerpt: dv.excerpt,
+      detail: dv.detail,
+      fixDirective: dv.fixDirective,
+    });
   }
 
   const durationMs = performance.now() - start;

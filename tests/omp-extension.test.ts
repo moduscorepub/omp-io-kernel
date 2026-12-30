@@ -25,6 +25,8 @@ function createTestOmpHarness(opts: Parameters<typeof createIoKernelExtension>[0
   const telemetryEvents: TurnTelemetryEvent[] = [];
   const lintResults: LintResult[] = [];
 
+  const sentMessages: Array<{ message: any; options: any }> = [];
+
   const api: OmpExtensionAPI = {
     logger: {
       warn: (msg) => warnings.push(msg),
@@ -41,6 +43,9 @@ function createTestOmpHarness(opts: Parameters<typeof createIoKernelExtension>[0
     },
     appendEntry(customType, data) {
       persistedEntries.push({ type: "custom", customType, data });
+    },
+    sendMessage(message, opts2) {
+      sentMessages.push({ message, options: opts2 });
     },
   };
 
@@ -81,6 +86,7 @@ function createTestOmpHarness(opts: Parameters<typeof createIoKernelExtension>[0
     statuses,
     telemetryEvents,
     lintResults,
+    sentMessages,
   };
 }
 
@@ -436,14 +442,15 @@ describe("omp-extension: full OMP 19.4.8 lifecycle integration", () => {
     expect(sysWithMemories.systemPrompt[1]).toContain(STATIC_KERNEL_MARKER);
     expect(sysWithMemories.systemPrompt[2]).toContain("<memories>");
 
-    // 2. FL5: assistant_message strips unambiguous punctuation-delimited filler on Anthropic non-tool replies only
-    const strippedAnth = await h.emit(
+    // 2. Safety Invariant #1 (History Immutability Lock): Opus 5.6 / thinking-bearing assistant messages are NEVER mutated
+    const lockedAnth = await h.emit(
       "assistant_message",
       {
         type: "assistant_message",
         message: {
           role: "assistant",
           provider: "anthropic",
+          model: "claude-opus-5-6",
           content: [
             { type: "thinking", thinking: "internal", signature: "s1" },
             { type: "text", text: "Understood. Production auth is intact and retry.ts stays unchanged." },
@@ -452,10 +459,42 @@ describe("omp-extension: full OMP 19.4.8 lifecycle integration", () => {
       },
       anthCtx,
     );
-    expect(strippedAnth.message.content[0]).toEqual({ type: "thinking", thinking: "internal", signature: "s1" });
-    expect(strippedAnth.message.content[1].text).toBe(
+    expect(lockedAnth).toBeUndefined();
+
+    // Even when legacy opt-in is enabled, Opus 5.6 and thinking blocks remain strictly immutable;
+    // only legacy non-thinking models without thinking blocks can opt in.
+    const hLegacy = createTestOmpHarness({ stripTrivialAnthropicPreamble: true });
+    const legacyCtx = hLegacy.makeCtx("anthropic", "claude-3-5-sonnet");
+    const strippedLegacy = await hLegacy.emit(
+      "assistant_message",
+      {
+        type: "assistant_message",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-3-5-sonnet",
+          content: [{ type: "text", text: "Understood. Production auth is intact and retry.ts stays unchanged." }],
+        },
+      },
+      legacyCtx,
+    );
+    expect(strippedLegacy.message.content[0].text).toBe(
       "Production auth is intact and retry.ts stays unchanged.",
     );
+    const opusLockedEvenWithOptIn = await hLegacy.emit(
+      "assistant_message",
+      {
+        type: "assistant_message",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-opus-5-6",
+          content: [{ type: "text", text: "Understood. Production auth is intact and retry.ts stays unchanged." }],
+        },
+      },
+      anthCtx,
+    );
+    expect(opusLockedEvenWithOptIn).toBeUndefined();
 
     // Must NOT strip when tool calls are present or on OpenAI chained sessions
     const toolAnth = await h.emit(
