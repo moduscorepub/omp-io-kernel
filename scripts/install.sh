@@ -6,7 +6,7 @@ OMP_AGENT_DIR="${OMP_AGENT_DIR:-$HOME/.omp/agent}"
 EXT_DIR="$OMP_AGENT_DIR/extensions"
 EXT_FILE="$EXT_DIR/io-kernel.ts"
 CONFIG_FILE="$OMP_AGENT_DIR/config.yml"
-CONFIG_ENTRY="~/.omp/agent/extensions/io-kernel.ts"
+CONFIG_ENTRY="${OMP_AGENT_DIR/#$HOME/~}/extensions/io-kernel.ts"
 
 REGISTER_CONFIG=1
 UNINSTALL=0

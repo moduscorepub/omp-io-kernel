@@ -18,6 +18,7 @@
     "./stream-gate": "./src/stream-gate.ts",
     "./wire-projection": "./src/wire-projection.ts",
     "./telemetry": "./src/telemetry.ts",
+    "./idle-fold": "./src/idle-fold.ts",
     "./epoch": "./src/epoch.ts"
   },
   "scripts": {

@@ -122,6 +122,15 @@ export function shouldBypassPayload(payload: unknown, modelId: string): boolean 
     return true;
   }
 
+  // Anthropic structured-output config (`output_config.format`) and server-side compaction calls
+  const outputConfig = p.output_config as Record<string, unknown> | undefined;
+  if (outputConfig?.format !== undefined && outputConfig?.format !== null) {
+    return true;
+  }
+  if (p.compaction !== undefined && p.compaction !== null) {
+    return true;
+  }
+
   const maxTokens = Number(p.max_tokens ?? p.max_output_tokens ?? 9999);
   if (/haiku|mini|nano|smol/i.test(modelId) && maxTokens < 512) {
     return true;
@@ -141,18 +150,26 @@ function stripCacheControl<T extends Record<string, unknown>>(block: T): T {
 
 function isAnthropicCacheableBlock(block: unknown): block is Record<string, unknown> {
   if (!block || typeof block !== "object") return false;
-  const type = (block as Record<string, unknown>).type;
-  // Anthropic rejects cache_control on thinking / redacted_thinking blocks with HTTP 400
-  return type !== "thinking" && type !== "redacted_thinking";
+  const rec = block as Record<string, unknown>;
+  const type = rec.type;
+  // Anthropic rejects cache_control on thinking/redacted_thinking and empty text blocks (HTTP 400);
+  // OMP also emits synthetic fallback/tool_addition/tool_removal blocks that must not hold cache_control.
+  if (
+    type === "thinking" ||
+    type === "redacted_thinking" ||
+    type === "fallback" ||
+    type === "tool_addition" ||
+    type === "tool_removal"
+  ) {
+    return false;
+  }
+  if (type === "text" && (typeof rec.text !== "string" || rec.text.length === 0)) {
+    return false;
+  }
+  return true;
 }
 
 function findLastCacheableBlockIndex(blocks: readonly unknown[]): number {
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const b = blocks[i];
-    if (b && typeof b === "object" && (b as Record<string, unknown>).type === "text") {
-      return i;
-    }
-  }
   for (let i = blocks.length - 1; i >= 0; i--) {
     if (isAnthropicCacheableBlock(blocks[i])) return i;
   }
@@ -244,6 +261,27 @@ export function patchAnthropicPayload<T extends Record<string, unknown>>(
   const rawMessages = Array.isArray(payload.messages) ? payload.messages : null;
   if (!rawMessages || rawMessages.length === 0) return payload;
 
+  // Detect whether the caller intentionally disabled caching (`dropCacheControl` / `cacheRetention: "none"`).
+  // When incoming payload carries zero breakpoints and no explicit epoch/consolidation options were requested,
+  // respect zero-cache mode instead of re-introducing cache_control markers.
+  let incomingMessageBps = 0;
+  for (const raw of rawMessages) {
+    const rec = raw as Record<string, unknown> | null;
+    if (rec && Array.isArray(rec.content)) {
+      incomingMessageBps += countBreakpointsOnArray(rec.content);
+    }
+  }
+  const incomingTotalBps =
+    countBreakpointsOnArray(payload.tools) +
+    countBreakpointsOnArray(payload.system) +
+    incomingMessageBps +
+    ("cache_control" in payload && payload.cache_control ? 1 : 0);
+  const preserveZeroCacheMode =
+    incomingTotalBps === 0 &&
+    opts.seedMessageIndex === undefined &&
+    opts.midTurnAnchorIndex === undefined &&
+    !opts.consolidateStaticAnchor;
+
   const nextPayload: Record<string, unknown> = { ...payload };
   if ("cache_control" in nextPayload) {
     delete nextPayload.cache_control;
@@ -265,17 +303,21 @@ export function patchAnthropicPayload<T extends Record<string, unknown>>(
       const cloned = msg.content.map((b) =>
         b && typeof b === "object" ? { ...(b as Record<string, unknown>) } : b,
       );
-      msg.content = isLast
-        ? cloned.filter(
-            (b) =>
-              !(
-                b &&
-                typeof b === "object" &&
-                (b as Record<string, unknown>).type === "text" &&
-                isEphemeralKernelText((b as Record<string, unknown>).text as string | undefined)
-              ),
-          )
-        : cloned;
+      if (isLast) {
+        const filtered = cloned.filter(
+          (b) =>
+            !(
+              b &&
+              typeof b === "object" &&
+              (b as Record<string, unknown>).type === "text" &&
+              isEphemeralKernelText((b as Record<string, unknown>).text as string | undefined)
+            ),
+        );
+        // Never erase the entire message if the sole user block happened to start with a sentinel
+        msg.content = filtered.length > 0 ? filtered : cloned;
+      } else {
+        msg.content = cloned;
+      }
     }
     return msg;
   });
@@ -286,15 +328,32 @@ export function patchAnthropicPayload<T extends Record<string, unknown>>(
     return payload;
   }
 
-  // Clone system & tools if we need to adjust static breakpoints
+  if (preserveZeroCacheMode) {
+    (lastMsg.content as Array<Record<string, unknown>>).push({
+      type: "text",
+      text: pulseText,
+    });
+    nextPayload.messages = msgs;
+    return nextPayload as T;
+  }
+
+  // Clone system & tools and strip illegal cache_control from non-cacheable blocks across system/messages
   if (Array.isArray(nextPayload.system)) {
-    nextPayload.system = nextPayload.system.map((s) =>
-      s && typeof s === "object" ? { ...(s as Record<string, unknown>) } : s,
-    );
+    nextPayload.system = nextPayload.system.map((s) => {
+      if (!s || typeof s !== "object") return s;
+      const cloned = { ...(s as Record<string, unknown>) };
+      return isAnthropicCacheableBlock(cloned) ? cloned : stripCacheControl(cloned);
+    });
   }
   if (Array.isArray(nextPayload.tools)) {
     nextPayload.tools = nextPayload.tools.map((t) =>
       t && typeof t === "object" ? { ...(t as Record<string, unknown>) } : t,
+    );
+  }
+  for (const m of msgs) {
+    if (!Array.isArray(m.content)) continue;
+    m.content = (m.content as Array<Record<string, unknown>>).map((b) =>
+      b && typeof b === "object" && !isAnthropicCacheableBlock(b) ? stripCacheControl(b) : b,
     );
   }
 
@@ -340,13 +399,18 @@ export function patchAnthropicPayload<T extends Record<string, unknown>>(
       );
     }
 
-    // Anthropic prefix order is tools -> system -> messages; place the single Anchor 1 at the
-    // end of the static prefix (system[last] if system exists, else tools[last]).
+    // Anthropic prefix order is tools -> system -> messages; place the single Anchor 1 on the
+    // last cacheable block of system if one exists, else tools[last].
+    let placedAnchor1 = false;
     if (Array.isArray(nextPayload.system) && nextPayload.system.length > 0) {
       const sysArr = nextPayload.system as Array<Record<string, unknown>>;
-      const idx = sysArr.length - 1;
-      sysArr[idx] = { ...sysArr[idx], cache_control: anchor1Cc };
-    } else if (Array.isArray(nextPayload.tools) && nextPayload.tools.length > 0) {
+      const idx = findLastCacheableBlockIndex(sysArr);
+      if (idx !== -1) {
+        sysArr[idx] = { ...sysArr[idx], cache_control: anchor1Cc };
+        placedAnchor1 = true;
+      }
+    }
+    if (!placedAnchor1 && Array.isArray(nextPayload.tools) && nextPayload.tools.length > 0) {
       const toolArr = nextPayload.tools as Array<Record<string, unknown>>;
       const idx = toolArr.length - 1;
       toolArr[idx] = { ...toolArr[idx], cache_control: anchor1Cc };
@@ -362,12 +426,12 @@ export function patchAnthropicPayload<T extends Record<string, unknown>>(
     const m = msgs[msgIdx];
     if (!m || !Array.isArray(m.content) || m.content.length === 0) return false;
     const blocks = m.content as Array<Record<string, unknown>>;
-    const targetIdx = findLastCacheableBlockIndex(blocks);
-    if (targetIdx === -1) return false;
-    // Clear existing breakpoints inside this message so a single message never uses >1 slot
+    // Always clear existing breakpoints inside this message first so an uncacheable message never leaks stale BPs
     for (let j = 0; j < blocks.length; j++) {
       blocks[j] = stripCacheControl(blocks[j]!);
     }
+    const targetIdx = findLastCacheableBlockIndex(blocks);
+    if (targetIdx === -1) return false;
     blocks[targetIdx] = { ...blocks[targetIdx], cache_control: makeCacheControl(ttl) };
     return true;
   };
@@ -400,17 +464,37 @@ export function patchAnthropicPayload<T extends Record<string, unknown>>(
     countBreakpointsOnArray(nextPayload.system) + countBreakpointsOnArray(nextPayload.tools);
   const maxMessageBps = Math.max(1, ANTHROPIC_MAX_BREAKPOINTS - staticBps);
 
-  // First count how many pinned messages actually hold a breakpoint
+  // First count exact breakpoints held by pinned messages
   let usedMessageBps = 0;
   for (const idx of pinnedMessageIndices) {
     const m = msgs[idx];
-    if (m && Array.isArray(m.content) && countBreakpointsOnArray(m.content) > 0) {
-      usedMessageBps++;
+    if (m && Array.isArray(m.content)) {
+      usedMessageBps += countBreakpointsOnArray(m.content);
     }
   }
 
+  // Enforce strict 4-BP ceiling across tools + system + messages (if static already took >=4, trim oldest static BPs)
+  const overflow = staticBps + usedMessageBps - ANTHROPIC_MAX_BREAKPOINTS;
+  if (overflow > 0) {
+    let toRemove = overflow;
+    for (const arr of [nextPayload.tools, nextPayload.system]) {
+      if (!Array.isArray(arr) || toRemove <= 0) continue;
+      for (let i = 0; i < arr.length && toRemove > 0; i++) {
+        const item = arr[i];
+        if (item && typeof item === "object" && (item as Record<string, unknown>).cache_control) {
+          arr[i] = stripCacheControl(item as Record<string, unknown>);
+          toRemove--;
+        }
+      }
+    }
+  }
+
+  const finalStaticBps =
+    countBreakpointsOnArray(nextPayload.system) + countBreakpointsOnArray(nextPayload.tools);
+  const effectiveMaxMessageBps = Math.max(0, ANTHROPIC_MAX_BREAKPOINTS - finalStaticBps);
+
   // Keep only the most recent non-pinned rolling message breakpoints that fit inside budget
-  let remainingOptionalBps = Math.max(0, maxMessageBps - usedMessageBps);
+  let remainingOptionalBps = Math.max(0, effectiveMaxMessageBps - usedMessageBps);
   for (let i = lastIdx - 1; i >= 0; i--) {
     if (pinnedMessageIndices.has(i)) continue;
     const m = msgs[i];
@@ -485,7 +569,7 @@ export function patchOpenAIPayload<T extends Record<string, unknown>>(
     const last = input[lastIdx] as Record<string, unknown>;
 
     if (last && typeof last === "object" && last.role === "user" && Array.isArray(last.content)) {
-      const cleaned = last.content.filter(
+      const filtered = last.content.filter(
         (b) =>
           !(
             b &&
@@ -493,6 +577,8 @@ export function patchOpenAIPayload<T extends Record<string, unknown>>(
             isEphemeralKernelText((b as Record<string, unknown>).text as string | undefined)
           ),
       );
+      // Defensive guard: never erase a user prompt if the only block matched a sentinel
+      const cleaned = filtered.length > 0 ? filtered : [...last.content];
       cleaned.push({ type: "input_text", text: pulseText });
       last.content = cleaned;
       input[lastIdx] = last;
@@ -532,7 +618,7 @@ export function patchOpenAIPayload<T extends Record<string, unknown>>(
     const last = messages[lastIdx] as Record<string, unknown>;
 
     if (last && typeof last === "object" && last.role === "user" && Array.isArray(last.content)) {
-      const cleaned = last.content.filter(
+      const filtered = last.content.filter(
         (b) =>
           !(
             b &&
@@ -540,6 +626,7 @@ export function patchOpenAIPayload<T extends Record<string, unknown>>(
             isEphemeralKernelText((b as Record<string, unknown>).text as string | undefined)
           ),
       );
+      const cleaned = filtered.length > 0 ? filtered : [...last.content];
       cleaned.push({ type: "text", text: pulseText });
       last.content = cleaned;
       messages[lastIdx] = last;

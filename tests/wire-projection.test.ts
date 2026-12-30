@@ -207,11 +207,196 @@ describe("wire-projection: Anthropic + OpenAI only & Seam #2, #4, #5, #6 fixes",
     expect((chatTool.messages as any)[2]).toEqual({ role: "developer", content: OUTBOUND_PULSE });
   });
 
-  test("shouldBypassPayload skips JSON-schema utility calls and tiny smol classifiers", () => {
+  test("shouldBypassPayload skips JSON-schema utility calls, Anthropic structured output/compaction, and tiny smol classifiers", () => {
     expect(shouldBypassPayload({ response_format: { type: "json_schema" } }, "gpt-5.6-sol")).toBe(true);
     expect(shouldBypassPayload({ text: { format: { type: "json_schema" } } }, "gpt-5.6-sol")).toBe(true);
+    expect(shouldBypassPayload({ output_config: { format: { type: "json_schema" } } }, "claude-opus-5-6")).toBe(true);
+    expect(shouldBypassPayload({ compaction: { type: "summarize" } }, "claude-opus-5-6")).toBe(true);
     expect(shouldBypassPayload({ max_tokens: 128 }, "claude-haiku-4")).toBe(true);
     expect(shouldBypassPayload({ max_output_tokens: 256 }, "gpt-5-mini")).toBe(true);
     expect(shouldBypassPayload({ max_tokens: 4096 }, "claude-opus-5-6")).toBe(false);
+  });
+
+  test("FL1: mixed [text, tool_result]/[text, image] pins BP_STABLE on trailing block, skips OMP non-cacheable/empty blocks, and respects zero-cache dropCacheControl mode", () => {
+    // 1. Mixed [text, tool_result] must pin BP_STABLE on tool_result (index 1), not earlier text (index 0)
+    const mixed = patchAnthropicPayload(
+      {
+        model: "claude-opus-5-6",
+        system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral", ttl: "1h" } }],
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "reminder" },
+              { type: "tool_result", tool_use_id: "t1", content: "large tool output" },
+            ],
+          },
+        ],
+      },
+      OUTBOUND_PULSE,
+    );
+    const mixedBlocks = (mixed.messages[0] as any).content;
+    expect(mixedBlocks[0].cache_control).toBeUndefined();
+    expect(mixedBlocks[1].cache_control).toEqual({ type: "ephemeral" });
+    expect(mixedBlocks[2].text).toBe(OUTBOUND_PULSE);
+
+    // 2. Skip fallback, tool_addition, tool_removal, and empty text blocks
+    const nonCacheableTail = patchAnthropicPayload(
+      {
+        model: "claude-opus-5-6",
+        system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }],
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image", source: { type: "base64", data: "abc" } },
+              { type: "text", text: "" },
+              { type: "fallback", text: "x" },
+              { type: "tool_addition", name: "foo" },
+              { type: "tool_removal", name: "bar" },
+            ],
+          },
+        ],
+      },
+      INBOUND_DIRECT_PULSE,
+    );
+    const tailBlocks = (nonCacheableTail.messages[0] as any).content;
+    expect(tailBlocks[0].cache_control).toEqual({ type: "ephemeral" });
+    expect(tailBlocks[1].cache_control).toBeUndefined();
+    expect(tailBlocks[2].cache_control).toBeUndefined();
+    expect(tailBlocks[3].cache_control).toBeUndefined();
+    expect(tailBlocks[4].cache_control).toBeUndefined();
+
+    // 3. Respect zero-cache mode (`dropCacheControl` retry with zero incoming breakpoints)
+    const noCache = patchAnthropicPayload(
+      {
+        model: "claude-opus-5-6",
+        system: [{ type: "text", text: "sys" }],
+        messages: [{ role: "user", content: "retry without cache_control" }],
+      },
+      INBOUND_DIRECT_PULSE,
+    );
+    expect(countAllAnthropicBreakpoints(noCache)).toBe(0);
+    expect((noCache.messages[0] as any).content).toEqual([
+      { type: "text", text: "retry without cache_control" },
+      { type: "text", text: INBOUND_DIRECT_PULSE },
+    ]);
+  });
+
+  test("FL2: user prompts mentioning sentinel strings mid-sentence or at start are NEVER silently erased", () => {
+    const promptWithSentinel = `Fix ${PULSE_SENTINEL} and <harness_io_kernel> matching in protocol.ts`;
+    const oai = patchOpenAIPayload(
+      {
+        model: "gpt-5.6-sol",
+        input: [{ role: "user", content: [{ type: "input_text", text: promptWithSentinel }] }],
+      },
+      INBOUND_DIRECT_PULSE,
+    );
+    expect((oai.input as any)[0].content).toEqual([
+      { type: "input_text", text: promptWithSentinel },
+      { type: "input_text", text: INBOUND_DIRECT_PULSE },
+    ]);
+
+    const anth = patchAnthropicPayload(
+      {
+        model: "claude-opus-5-6",
+        system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }],
+        messages: [{ role: "user", content: [{ type: "text", text: promptWithSentinel }] }],
+      },
+      INBOUND_DIRECT_PULSE,
+    );
+    expect((anth.messages[0] as any).content[0].text).toBe(promptWithSentinel);
+
+    // Even if a user literally pastes a sentinel at column 0 as their sole block OR inside a multi-block prompt, it is preserved!
+    const literalSentinelPrompt = `${PULSE_SENTINEL} why did this trigger?`;
+    const oaiLiteral = patchOpenAIPayload(
+      {
+        model: "gpt-5.6-sol",
+        input: [{ role: "user", content: [{ type: "input_text", text: literalSentinelPrompt }] }],
+      },
+      INBOUND_DIRECT_PULSE,
+    );
+    expect((oaiLiteral.input as any)[0].content[0].text).toBe(literalSentinelPrompt);
+
+    // Multi-block user message `[image, text("<!--omp:io-pulse--> ...")]` must NEVER lose its text block
+    const multiBlockOai = patchOpenAIPayload(
+      {
+        model: "gpt-5.6-sol",
+        input: [
+          {
+            role: "user",
+            content: [
+              { type: "input_image", image_url: "data:image/png;base64,abc" },
+              { type: "input_text", text: literalSentinelPrompt },
+            ],
+          },
+        ],
+      },
+      INBOUND_DIRECT_PULSE,
+    );
+    expect((multiBlockOai.input as any)[0].content).toHaveLength(3);
+    expect((multiBlockOai.input as any)[0].content[1].text).toBe(literalSentinelPrompt);
+
+    const multiBlockAnth = patchAnthropicPayload(
+      {
+        model: "claude-opus-5-6",
+        system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }],
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image", source: { type: "base64", data: "abc" } },
+              { type: "text", text: "<harness_io_kernel> explain this tag" },
+            ],
+          },
+        ],
+      },
+      INBOUND_DIRECT_PULSE,
+    );
+    expect((multiBlockAnth.messages[0] as any).content[1].text).toBe(
+      "<harness_io_kernel> explain this tag",
+    );
+  });
+
+  test("FL1 adversarial: strips pre-existing cache_control on non-cacheable/empty blocks, respects 4-BP ceiling, and skips empty system[last] on consolidation", () => {
+    const hostile = patchAnthropicPayload(
+      {
+        model: "claude-opus-5-6",
+        tools: [
+          { name: "t1", input_schema: {}, cache_control: { type: "ephemeral", ttl: "1h" } },
+          { name: "t2", input_schema: {}, cache_control: { type: "ephemeral", ttl: "1h" } },
+        ],
+        system: [
+          { type: "text", text: "real sys", cache_control: { type: "ephemeral", ttl: "1h" } },
+          { type: "text", text: "", cache_control: { type: "ephemeral", ttl: "1h" } },
+        ],
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "x", cache_control: { type: "ephemeral" } },
+              { type: "text", text: "earlier", cache_control: { type: "ephemeral" } },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              { type: "thinking", thinking: "bad", cache_control: { type: "ephemeral" } },
+              { type: "text", text: "", cache_control: { type: "ephemeral" } },
+            ],
+          },
+        ],
+      },
+      INBOUND_DIRECT_PULSE,
+      { consolidateStaticAnchor: true },
+    );
+    expect(countAllAnthropicBreakpoints(hostile)).toBeLessThanOrEqual(4);
+    // Anchor 1 consolidated onto system[0] ("real sys"), NOT empty system[1]
+    expect((hostile.system[0] as any).cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect((hostile.system[1] as any).cache_control).toBeUndefined();
+    // Non-cacheable blocks in messages MUST have zero cache_control
+    expect((hostile.messages[0] as any).content[0].cache_control).toBeUndefined();
+    expect((hostile.messages[1] as any).content[0].cache_control).toBeUndefined();
+    expect((hostile.messages[1] as any).content[1].cache_control).toBeUndefined();
   });
 });

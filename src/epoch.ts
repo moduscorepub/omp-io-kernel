@@ -1,7 +1,10 @@
 /**
- * Sawtooth Epoch Model: immutable append-only epochs, break-even compaction math,
- * Phase 1 ingress pruning, Phase 2 turn-boundary triggers, Phase 3 cache-forked compaction,
- * Phase 4 atomic rollover with clean tail splice, and 3-Anchor + >20-block lookback projection.
+ * Standalone SDK module — Sawtooth Epoch Model (unwired in `src/omp-extension.ts`).
+ *
+ * NOTE: `omp/19.4.8` natively owns `SessionManager`, 20 KB `artifact://` spilling,
+ * 4-breakpoint anchoring, and `shake`/`snapcompact`/`handoff` compaction, while live
+ * Anthropic cold-cache idle folding lives in `src/idle-fold.ts`. This module is retained
+ * strictly as a standalone library export (`omp-io-kernel/epoch`) for custom harnesses.
  *
  * Strictly Anthropic + OpenAI only (zero Gemini).
  */

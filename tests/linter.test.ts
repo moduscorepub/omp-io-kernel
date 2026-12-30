@@ -195,4 +195,60 @@ describe("linter: seam #7 & #8 defect fixes", () => {
     expect(retry).toContain(`<${RETRY_TAG}>`);
     expect(retry).toContain("PREAMBLE_FILLER");
   });
+
+  test("FL3: eliminates verified false positives (action openings, unquoted calls, balanced-paren URLs, 4-space indented code)", () => {
+    // FP_12, FP_13, FP_14: direct status/diagnosis openings must NOT trip meta_announcement
+    expect(
+      lintOutboundProse(
+        "I have updated client.ts to inline the backoff loop, keeping MAX_RETRIES at 3 so retries stay bounded.",
+      ).passed,
+    ).toBe(true);
+    expect(
+      lintOutboundProse(
+        "I checked src/linter.ts and confirmed fence closing tracks both marker character and opening length.",
+      ).passed,
+    ).toBe(true);
+    expect(
+      lintOutboundProse(
+        "Here is the exact root cause: Date.now() freezes inside the 60-second expiry window.",
+      ).passed,
+    ).toBe(true);
+
+    // FP_7: unquoted multi-arg function call must NOT trip mid_clause_parenthetical
+    expect(
+      lintOutboundProse(
+        "Updating parseHeader(req, res, opts, flags) keeps header validation strict across all routes.",
+      ).passed,
+    ).toBe(true);
+
+    // FP_8: Markdown link with balanced parentheses in URL must strip cleanly without stray ')'
+    const urlText =
+      "See [Prompt Caching](https://en.wikipedia.org/wiki/Cache_(computing)_notes) for TTL semantics across sessions.";
+    const paras = extractProseParagraphs(urlText);
+    expect(paras).toEqual(["See Prompt Caching for TTL semantics across sessions."]);
+    expect(lintOutboundProse(urlText).passed).toBe(true);
+
+    // FP_5: CommonMark 4-space / 6-space nested / tab indented code blocks must NOT be linted as choppy prose
+    const indentedCode = [
+      "Leaving auth intact, I isolated the parser behavior below.",
+      "",
+      "    function check() {",
+      "      // Check cache. Verify hash. Reset state. Emit log.",
+      "      const a = 1;",
+      "\t  const b = 2;",
+      "    }",
+      "",
+      "All unit tests pass, so no further edits are required.",
+    ].join("\n");
+    expect(extractProseParagraphs(indentedCode)).toEqual([
+      "Leaving auth intact, I isolated the parser behavior below.",
+      "All unit tests pass, so no further edits are required.",
+    ]);
+    expect(lintOutboundProse(indentedCode).passed).toBe(true);
+
+    // Contraction "Here's a summary..." must still trigger PREAMBLE_FILLER
+    const heresSummary = lintOutboundProse("Here's a summary of the wire patch changes.");
+    expect(heresSummary.passed).toBe(false);
+    expect(heresSummary.violations[0]?.code).toBe("PREAMBLE_FILLER");
+  });
 });

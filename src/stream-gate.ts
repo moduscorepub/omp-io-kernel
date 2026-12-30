@@ -1,5 +1,11 @@
 /**
- * Non-blocking streaming prose gate & retry orchestrator.
+ * Standalone SDK module — Non-blocking streaming prose gate & retry orchestrator
+ * (unwired in `src/omp-extension.ts`).
+ *
+ * NOTE: `omp/19.4.8`'s `ExtensionAPI` does not expose a pre-TUI SSE delta interceptor, so
+ * live OMP sessions run post-turn prose checking in `message_end` + Anthropic preamble
+ * hygiene in `assistant_message`. This module is retained strictly as a standalone library
+ * export (`omp-io-kernel/stream-gate`) for custom streaming harnesses.
  *
  * Runtime invariants:
  * 1. Tool-Call Bypass: thinking and tool_use events pass straight through; the moment

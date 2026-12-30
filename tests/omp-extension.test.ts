@@ -412,4 +412,328 @@ describe("omp-extension: full OMP 19.4.8 lifecycle integration", () => {
       ),
     ).toBeUndefined();
   });
+
+  test("FL2 + FL4 + FL5 + SF1_idle_fold: Zone 1 placement before <memories>, retry/side-call correlation, aborted turns, Anthropic assistant_message hygiene, and resumed-session idle fold", async () => {
+    let fakeNow = 100_000_000;
+    const h = createTestOmpHarness({
+      now: () => fakeNow,
+      idleFoldConfig: { minContextTokens: 1_000, minSavingsTokens: 500, keepTailMessages: 2, maxToolResultChars: 400 },
+    });
+    const anthCtx = h.makeCtx("anthropic", "claude-opus-5-6");
+    const oaiCtx = h.makeCtx("openai-codex", "gpt-5.6-sol");
+
+    // 1. FL2: before_agent_start inserts STATIC_IO_KERNEL BEFORE <memories> / <project-context>
+    const sysWithMemories = await h.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "hi",
+        systemPrompt: ["Base OMP prompt", "<memories>\nRemember X\n</memories>", "<project-context>\nRepo Y\n</project-context>"],
+      },
+      anthCtx,
+    );
+    expect(sysWithMemories.systemPrompt).toHaveLength(4);
+    expect(sysWithMemories.systemPrompt[1]).toContain(STATIC_KERNEL_MARKER);
+    expect(sysWithMemories.systemPrompt[2]).toContain("<memories>");
+
+    // 2. FL5: assistant_message strips unambiguous punctuation-delimited filler on Anthropic non-tool replies only
+    const strippedAnth = await h.emit(
+      "assistant_message",
+      {
+        type: "assistant_message",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          content: [
+            { type: "thinking", thinking: "internal", signature: "s1" },
+            { type: "text", text: "Understood. Production auth is intact and retry.ts stays unchanged." },
+          ],
+        },
+      },
+      anthCtx,
+    );
+    expect(strippedAnth.message.content[0]).toEqual({ type: "thinking", thinking: "internal", signature: "s1" });
+    expect(strippedAnth.message.content[1].text).toBe(
+      "Production auth is intact and retry.ts stays unchanged.",
+    );
+
+    // Must NOT strip when tool calls are present or on OpenAI chained sessions
+    const toolAnth = await h.emit(
+      "assistant_message",
+      {
+        type: "assistant_message",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          content: [
+            { type: "text", text: "Got it. Running tests now." },
+            { type: "toolCall", id: "c1", name: "bash", arguments: {} },
+          ],
+        },
+      },
+      anthCtx,
+    );
+    expect(toolAnth).toBeUndefined();
+
+    const oaiUntouched = await h.emit(
+      "assistant_message",
+      {
+        type: "assistant_message",
+        message: {
+          role: "assistant",
+          provider: "openai-codex",
+          content: [{ type: "text", text: "Understood. Production auth is intact." }],
+        },
+      },
+      oaiCtx,
+    );
+    expect(oaiUntouched).toBeUndefined();
+
+    // Multi-block Anthropic message where Block 0 is clean prose MUST NOT strip Block 1 mid-reply
+    const multiTextAnth = await h.emit(
+      "assistant_message",
+      {
+        type: "assistant_message",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          content: [
+            { type: "text", text: "Production auth is intact across all routes." },
+            { type: "text", text: "Sure. You can advance the timer whenever ready." },
+          ],
+        },
+      },
+      anthCtx,
+    );
+    expect(multiTextAnth).toBeUndefined();
+
+    // Explicit `msg.provider: "openai-codex"` overrides stale Anthropic context cleanly
+    const explicitOaiUnderAnthCtx = await h.emit(
+      "assistant_message",
+      {
+        type: "assistant_message",
+        message: {
+          role: "assistant",
+          provider: "openai-codex",
+          content: [{ type: "text", text: "Understood. Production auth is intact." }],
+        },
+      },
+      anthCtx,
+    );
+    expect(explicitOaiUnderAnthCtx).toBeUndefined();
+
+    // FL2 object-block & single-string before_agent_start shapes preserve format and insert before <memories>
+    const objSys = await h.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "hi",
+        systemPrompt: [
+          { type: "text", text: "Base prompt" },
+          { type: "text", text: "<memories>\nRemember\n</memories>" },
+        ],
+      },
+      anthCtx,
+    );
+    expect(objSys.systemPrompt[1]).toEqual({ type: "text", text: expect.stringContaining(STATIC_KERNEL_MARKER) });
+    const strSys = await h.emit(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        prompt: "hi",
+        systemPrompt: "Base prompt\n<memories>\nRemember\n</memories>",
+      },
+      anthCtx,
+    );
+    expect(strSys.systemPrompt).toHaveLength(3);
+    expect(strSys.systemPrompt[1]).toContain(STATIC_KERNEL_MARKER);
+    expect(strSys.systemPrompt[2]).toContain("<memories>");
+
+    // 3. FL4: retry keeps patching/nudge, side-calls ignored, aborted message_end doesn't corrupt baseline, provider switch resets epoch
+    await h.emit("session_start", { type: "session_start" }, anthCtx);
+    await h.emit("context", { type: "context", messages: [{ role: "user", content: "turn 1" }] }, anthCtx);
+    const p1 = await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "claude-opus-5-6",
+          system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral", ttl: "1h" } }],
+          messages: [{ role: "user", content: "turn 1" }],
+        },
+      },
+      anthCtx,
+    );
+    expect(p1.messages[0].content[1].text).toBe(INBOUND_DIRECT_PULSE);
+
+    // Provider retry (same message count, NO new `context` event) MUST still patch cleanly!
+    const p1Retry = await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "claude-opus-5-6",
+          system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral", ttl: "1h" } }],
+          messages: [{ role: "user", content: "turn 1" }],
+        },
+      },
+      anthCtx,
+    );
+    expect(p1Retry).toBeDefined();
+    expect(p1Retry.messages[0].content[1].text).toBe(INBOUND_DIRECT_PULSE);
+
+    // Out-of-band side-call with different message count MUST be ignored
+    const sideCall = await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "claude-opus-5-6",
+          system: [{ type: "text", text: "summarize" }],
+          messages: [
+            { role: "user", content: "a" },
+            { role: "assistant", content: "b" },
+            { role: "user", content: "c" },
+          ],
+        },
+      },
+      anthCtx,
+    );
+    expect(sideCall).toBeUndefined();
+
+    // Complete Turn 1 successfully
+    await h.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          content: [{ type: "text", text: "Done cleanly without filler." }],
+          usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 8000, totalTokens: 8120 },
+        },
+      },
+      anthCtx,
+    );
+    expect(h.telemetryEvents).toHaveLength(1);
+
+    // Aborted Turn 2 must NOT record telemetry or poison baseline
+    await h.emit(
+      "context",
+      { type: "context", messages: [{ role: "user", content: "turn 1" }, { role: "user", content: "turn 2" }] },
+      anthCtx,
+    );
+    await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "claude-opus-5-6",
+          system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral", ttl: "1h" } }],
+          messages: [
+            { role: "user", content: "turn 1" },
+            { role: "user", content: "turn 2" },
+          ],
+        },
+      },
+      anthCtx,
+    );
+    await h.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          stopReason: "aborted",
+          content: [],
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+        },
+      },
+      anthCtx,
+    );
+    expect(h.telemetryEvents).toHaveLength(1); // aborted turn ignored!
+
+    // 4. SF1_idle_fold: advance clock 70 minutes (> 1h TTL) -> cold fold triggers cleanly and subsequent warm turn hits cache
+    fakeNow += 70 * 60_000;
+    const hugeOut = "x".repeat(6000);
+    const oldHistory = [
+      { role: "user", content: [{ type: "text", text: "inspect logs" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "y".repeat(2000), signature: "sig" },
+          { type: "tool_use", id: "c1", name: "bash", input: {} },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: hugeOut }] },
+      { role: "assistant", content: [{ type: "text", text: "Logs inspected." }] },
+      { role: "user", content: [{ type: "text", text: "continuing after break" }] },
+    ];
+    await h.emit("context", { type: "context", messages: oldHistory }, anthCtx);
+    const foldedReq = await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "claude-opus-5-6",
+          system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral", ttl: "1h" } }],
+          messages: oldHistory,
+        },
+      },
+      anthCtx,
+    );
+    expect(foldedReq.messages[2].content[0].content).toContain("IDLE-COLD FOLDED tool_result");
+    await h.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          content: [{ type: "text", text: "Continued cleanly after break." }],
+          usage: { input: 50, output: 20, cacheRead: 0, cacheWrite: 2000, totalTokens: 2070 },
+        },
+      },
+      anthCtx,
+    );
+    expect(h.telemetryEvents[h.telemetryEvents.length - 1]?.status).toBe("COLD_OR_EPOCH_RESET");
+
+    // Warm follow-up 30s later replays sticky folded prefix with ZERO PREFIX_MUTATION
+    fakeNow += 30_000;
+    const warmHistory = [
+      ...oldHistory,
+      { role: "assistant", content: [{ type: "text", text: "Continued cleanly after break." }] },
+      { role: "user", content: [{ type: "text", text: "next step" }] },
+    ];
+    await h.emit("context", { type: "context", messages: warmHistory }, anthCtx);
+    const warmReq = await h.emit(
+      "before_provider_request",
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "claude-opus-5-6",
+          system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral", ttl: "1h" } }],
+          messages: warmHistory,
+        },
+      },
+      anthCtx,
+    );
+    expect(warmReq.messages[2].content[0].content).toContain("IDLE-COLD FOLDED tool_result");
+    await h.emit(
+      "message_end",
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          content: [{ type: "text", text: "Next step verified." }],
+          usage: { input: 40, output: 15, cacheRead: 2000, cacheWrite: 100, totalTokens: 2155 },
+        },
+      },
+      anthCtx,
+    );
+    expect(h.telemetryEvents[h.telemetryEvents.length - 1]?.status).toBe("OK_CACHE_HIT");
+    expect(h.telemetryEvents[h.telemetryEvents.length - 1]?.diff).toBeNull();
+  });
 });

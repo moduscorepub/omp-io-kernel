@@ -272,4 +272,98 @@ describe("telemetry: multi-provider normalization (Seam #2) & prefix mutation de
     expect(oaiDrifted.telemetry.status).toBe("PREFIX_MUTATION");
     expect(oaiDrifted.telemetry.diff?.segment).toBe("system");
   });
+
+  test("FL4: ignores static cache_control consolidation, preserves full-frame baseline across OpenAI delta chains, auto-resets on provider switch, and discards aborted pending turns", async () => {
+    // 1. Static cache_control moving between tools/system must NOT trigger false PREFIX_MUTATION
+    const bpProbe = new CacheTelemetryProbe();
+    await bpProbe.wrap(
+      "anthropic",
+      {
+        system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral", ttl: "1h" } }],
+        tools: [{ name: "read", cache_control: { type: "ephemeral", ttl: "1h" } }],
+        messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      },
+      async () => ({ usage: { cache_read_input_tokens: 0, cache_creation_input_tokens: 10000, input_tokens: 50 } }),
+    );
+    const bpConsolidated = await bpProbe.wrap(
+      "anthropic",
+      {
+        system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral", ttl: "1h" } }],
+        tools: [{ name: "read" }], // consolidated breakpoint removed from tools
+        messages: [
+          { role: "user", content: [{ type: "text", text: "hi" }] },
+          { role: "assistant", content: [{ type: "text", text: "ok" }] },
+          { role: "user", content: [{ type: "text", text: "next" }] },
+        ],
+      },
+      async () => ({ usage: { cache_read_input_tokens: 10000, cache_creation_input_tokens: 200, input_tokens: 20 } }),
+    );
+    expect(bpConsolidated.telemetry.diff).toBeNull();
+    expect(bpConsolidated.telemetry.status).toBe("OK_CACHE_HIT");
+
+    // 2. OpenAI delta turn preserves prevFullFrame so full resend after chain expiry still detects message drift
+    const oaiChainProbe = new CacheTelemetryProbe();
+    await oaiChainProbe.wrap(
+      "openai",
+      {
+        instructions: "sys",
+        tools: [{ name: "read" }],
+        input: [{ role: "user", content: [{ type: "input_text", text: "turn 1 original" }] }],
+      },
+      async () => ({ usage: { input_tokens: 10000, input_tokens_details: { cached_tokens: 0 } } }),
+    );
+    await oaiChainProbe.wrap(
+      "openai",
+      {
+        previous_response_id: "resp_1",
+        instructions: "sys",
+        tools: [{ name: "read" }],
+        input: [{ type: "function_call_output", call_id: "c1", output: "ok" }],
+      },
+      async () => ({ usage: { input_tokens: 10500, input_tokens_details: { cached_tokens: 10000 } } }),
+    );
+    // Full resend where turn 1 text mutated -> MUST be caught against preserved prevFullFrame
+    const resendDrifted = await oaiChainProbe.wrap(
+      "openai",
+      {
+        instructions: "sys",
+        tools: [{ name: "read" }],
+        input: [
+          { role: "user", content: [{ type: "input_text", text: "turn 1 MUTATED" }] },
+          { role: "user", content: [{ type: "input_text", text: "turn 2" }] },
+        ],
+      },
+      async () => ({ usage: { input_tokens: 10800, input_tokens_details: { cached_tokens: 0 } } }),
+    );
+    expect(resendDrifted.telemetry.status).toBe("PREFIX_MUTATION");
+    expect(resendDrifted.telemetry.diff?.segment).toBe("messages[0]");
+
+    // 3. Auto-reset epoch on provider switch + discardPending keeps baseline clean
+    const switchProbe = new CacheTelemetryProbe();
+    switchProbe.observeRequest("anthropic", {
+      system: [{ type: "text", text: "sys" }],
+      messages: [{ role: "user", content: [{ type: "text", text: "a" }] }],
+    });
+    switchProbe.recordUsage("anthropic", {
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 5000,
+      input_tokens: 50,
+    });
+    // Aborted turn observed then discarded
+    switchProbe.observeRequest("anthropic", {
+      system: [{ type: "text", text: "CORRUPT_ABORTED" }],
+      messages: [{ role: "user", content: [{ type: "text", text: "a" }] }],
+    });
+    switchProbe.discardPending();
+    expect(switchProbe.recordUsage("anthropic", { input_tokens: 0 })).toBeNull();
+
+    // Switch provider to OpenAI -> epoch advances cleanly instead of firing PREFIX_MUTATION
+    const switchedObs = switchProbe.observeRequest("openai", {
+      instructions: "different codex prompt",
+      input: [{ role: "user", content: [{ type: "input_text", text: "b" }] }],
+    });
+    expect(switchedObs.wasColdOrReset).toBe(true);
+    expect(switchedObs.diff).toBeNull();
+    expect(switchProbe.getEpoch()).toBe(1);
+  });
 });

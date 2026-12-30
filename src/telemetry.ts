@@ -201,18 +201,28 @@ function stripEphemeralMessageArtifacts(
  * cause false-positive PREFIX_MUTATION alerts on warm cache hits, while keeping every real
  * system prompt block (`system[1..N]`) byte-verified.
  */
+function stripCacheControlFromArray(items: unknown): unknown {
+  if (!Array.isArray(items)) return items;
+  return items.map((item) => {
+    if (item && typeof item === "object" && "cache_control" in item) {
+      const { cache_control: _cc, ...rest } = item as Record<string, unknown>;
+      return rest;
+    }
+    return item;
+  });
+}
+
 function normalizeSystemForPrefixFrame(system: unknown): unknown {
   if (!Array.isArray(system) || system.length === 0) return system;
   const first = system[0];
-  if (
+  const sliced =
     first &&
     typeof first === "object" &&
     typeof (first as Record<string, unknown>).text === "string" &&
     ((first as Record<string, unknown>).text as string).startsWith("x-anthropic-billing-header:")
-  ) {
-    return system.slice(1);
-  }
-  return system;
+      ? system.slice(1)
+      : system;
+  return stripCacheControlFromArray(sliced);
 }
 
 /**
@@ -245,7 +255,7 @@ export function buildPrefixFrame(
 
   const entries: Array<[string, unknown]> = [
     ["system", normalizeSystemForPrefixFrame(req.system ?? req.instructions ?? null)],
-    ["tools", req.tools ?? null],
+    ["tools", stripCacheControlFromArray(req.tools ?? null)],
   ];
 
   // For OpenAI stateful chained Responses (`previous_response_id`), `input` contains only the
@@ -333,6 +343,9 @@ export class CacheTelemetryProbe {
   private turn = 0;
   private epoch = 0;
   private prevFrame: PrefixFrame | null = null;
+  /** Preserves the last full (non-incremental) frame so OpenAI `previous_response_id` delta turns don't blind full-resend diffing. */
+  private prevFullFrame: PrefixFrame | null = null;
+  private prevProvider: Provider | null = null;
   private prevCacheRead = 0;
   private pending: PendingRequestObservation | null = null;
   private lastEvent: TurnTelemetryEvent | null = null;
@@ -360,26 +373,39 @@ export class CacheTelemetryProbe {
   public markCompactionEpoch(): void {
     this.epoch += 1;
     this.prevFrame = null;
+    this.prevFullFrame = null;
     this.prevCacheRead = 0;
+    this.pending = null;
+  }
+
+  /** Discards an in-flight observation (e.g., when a request aborts or errors) without corrupting baseline state. */
+  public discardPending(): void {
     this.pending = null;
   }
 
   /**
    * Phase 1 of split-hook telemetry (e.g., OMP `before_provider_request`):
    * Frames the outgoing wire payload and detects any local prefix mutation immediately.
+   * Automatically advances the epoch if the provider switches mid-session.
    */
   public observeRequest(
     provider: Provider,
     wireRequest: unknown,
   ): PendingRequestObservation {
+    if (this.prevProvider !== null && this.prevProvider !== provider) {
+      this.markCompactionEpoch();
+    }
     const frame = buildPrefixFrame(wireRequest, this.opts.extraTags ?? []);
-    const diff = this.prevFrame ? findPrefixDiff(this.prevFrame, frame) : null;
+    const baseline = frame.isIncrementalChain
+      ? this.prevFrame
+      : (this.prevFullFrame ?? this.prevFrame);
+    const diff = baseline ? findPrefixDiff(baseline, frame) : null;
     const obs: PendingRequestObservation = {
       provider,
       frame,
       diff,
-      wasColdOrReset: this.prevFrame === null,
-      prefixBytesPrev: this.prevFrame?.bytes.length ?? 0,
+      wasColdOrReset: baseline === null,
+      prefixBytesPrev: baseline?.bytes.length ?? 0,
       prefixBytesCurr: frame.bytes.length,
     };
     this.pending = obs;
@@ -424,7 +450,11 @@ export class CacheTelemetryProbe {
       diff: obs.diff,
     };
 
+    this.prevProvider = provider;
     this.prevFrame = obs.frame;
+    if (!obs.frame.isIncrementalChain) {
+      this.prevFullFrame = obs.frame;
+    }
     this.prevCacheRead = usage.cache_read_input_tokens;
     this.lastEvent = telemetry;
     this.opts.onEvent?.(telemetry);

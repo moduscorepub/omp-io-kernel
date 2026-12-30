@@ -75,7 +75,7 @@ const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE_RE = /^\s{0,3}(`{3,}|~{3,})\s*$/;
 const SKIP_LINE_RE =
   /^\s*(?:#{1,6}(?:\s|$)|>|\|(?:[^|]*\|)+|(?:[-*_]\s*){3,}$|[-*+]\s+|\d+[.)]\s+)/;
-const MD_LINK_RE = /!?\[([^\]]*)\]\([^)]+\)/g;
+const INDENTED_CODE_LINE_RE = /^(?: {4}|\t)/;
 const INLINE_CODE_RE = /(`+)([^\n]*?)\1/g;
 const INLINE_EMPHASIS_MULTI_RE = /(\*\*|__|~~)/g;
 const INLINE_EMPHASIS_SINGLE_RE = /(?<!\w)[*_]|[*_](?!\w)/g;
@@ -107,9 +107,53 @@ const PREAMBLE_PATTERNS: ReadonlyArray<{ subtype: string; re: RegExp }> = [
   },
   {
     subtype: "meta_announcement",
-    re: /^(?:here (?:is|are|'s)\b|below (?:is|are) (?:a |the )?(?:summary|list|breakdown)\b|good news\b|bad news\b|note that\b|please note\b|as requested\b|as you asked\b|let me (?:help|explain|walk you through|break down|break)\b|i have (?:finished|completed|updated|looked)\b|i've (?:finished|completed)\b|i looked at\b|i checked\b)/i,
+    re: /^(?:here(?:\s+(?:is|are)|'s) (?:a |the )?(?:summary|list|breakdown|overview|quick summary|\d+\b)|below (?:is|are) (?:a |the )?(?:summary|list|breakdown)\b|good news\b|bad news\b|note that\b|please note\b|as requested\b|as you asked\b|let me (?:help|explain|walk you through|break down|break)\b|i have (?:finished|completed)\b|i've (?:finished|completed)\b|i looked at\b|i checked\b(?!(?:(?!\.\s|[!?]).)*\band\s+(?:confirmed|verified|found|fixed|patched|updated)\b))/i,
   },
 ];
+
+/**
+ * Replaces Markdown links/images (`[label](url)` / `![alt](url)`) with their label text
+ * while properly balancing nested parentheses inside URLs (e.g., Wikipedia links like
+ * `[Foo](https://example.com/Foo_(bar)_baz)`).
+ */
+function stripMarkdownLinks(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const start = i;
+    if (text[i] === "!" && text[i + 1] === "[") {
+      i++;
+    }
+    if (text[i] === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
+        let depth = 0;
+        let j = closeBracket + 1;
+        while (j < text.length) {
+          const ch = text[j];
+          if (ch === "\\" && j + 1 < text.length) {
+            j += 2;
+            continue;
+          }
+          if (ch === "(") depth++;
+          else if (ch === ")") {
+            depth--;
+            if (depth === 0) break;
+          }
+          j++;
+        }
+        if (depth === 0 && j < text.length) {
+          out += text.slice(i + 1, closeBracket);
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+    out += text[start];
+    i = start + 1;
+  }
+  return out;
+}
 
 /**
  * Single-pass O(n) Markdown prose extractor.
@@ -127,9 +171,7 @@ export function extractProseParagraphs(markdown: string): string[] {
 
   const flush = () => {
     if (buffer.length === 0) return;
-    const joined = buffer
-      .join(" ")
-      .replace(MD_LINK_RE, "$1")
+    const joined = stripMarkdownLinks(buffer.join(" "))
       .replace(INLINE_CODE_RE, "CODE_TOK")
       .replace(INLINE_EMPHASIS_MULTI_RE, "")
       .replace(INLINE_EMPHASIS_SINGLE_RE, "")
@@ -138,6 +180,8 @@ export function extractProseParagraphs(markdown: string): string[] {
     if (joined.length > 0) paragraphs.push(joined);
     buffer = [];
   };
+
+  let inIndentedCode = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
@@ -161,12 +205,28 @@ export function extractProseParagraphs(markdown: string): string[] {
       // CommonMark rule: backtick fence info strings cannot contain backticks
       if (char === "~" || !info.includes("`")) {
         flush();
+        inIndentedCode = false;
         activeFence = { char, len: marker.length };
         continue;
       }
     }
 
-    if (line.trim() === "" || SKIP_LINE_RE.test(line)) {
+    if (line.trim() === "") {
+      flush();
+      continue;
+    }
+
+    // Skip CommonMark 4-space / tab indented code blocks (starting outside a prose paragraph)
+    if (buffer.length === 0 && INDENTED_CODE_LINE_RE.test(line)) {
+      inIndentedCode = true;
+      continue;
+    }
+    if (inIndentedCode && INDENTED_CODE_LINE_RE.test(line)) {
+      continue;
+    }
+    inIndentedCode = false;
+
+    if (SKIP_LINE_RE.test(line)) {
       flush();
       continue;
     }
@@ -382,53 +442,60 @@ function checkCenterEmbedding(
   let midClauseCount = 0;
   let sentenceFlagged = false;
 
-  // 1. O(n) parenthesis depth stack
+  // 1. O(n) parenthesis depth stack (ignoring unquoted identifier-attached calls like foo(a, b, c))
   let depth = 0;
   let maxDepth = 0;
   let topStart = -1;
+  let isIdentifierCall = false;
 
   for (let i = 0; i < sentence.length; i++) {
     const ch = sentence[i];
     if (ch === "(") {
-      if (depth === 0) topStart = i;
+      if (depth === 0) {
+        topStart = i;
+        isIdentifierCall = i > 0 && /[A-Za-z0-9_$]/.test(sentence[i - 1] ?? "");
+      }
       depth++;
       if (depth > maxDepth) maxDepth = depth;
     } else if (ch === ")" && depth > 0) {
       depth--;
       if (depth === 0 && topStart !== -1) {
-        const beforeWords = countWords(sentence.slice(0, topStart));
-        const inside = sentence.slice(topStart + 1, i);
-        const insideWords = countWords(inside);
-        const afterWords = countWords(sentence.slice(i + 1));
+        if (!isIdentifierCall) {
+          const beforeWords = countWords(sentence.slice(0, topStart));
+          const inside = sentence.slice(topStart + 1, i);
+          const insideWords = countWords(inside);
+          const afterWords = countWords(sentence.slice(i + 1));
 
-        if (maxDepth > 1) {
-          sentenceFlagged = true;
-          violations.push({
-            code: "CENTER_EMBEDDING",
-            subtype: "nested_parenthetical",
-            paragraphIndex,
-            excerpt: sentence.slice(topStart, i + 1),
-            detail: "Nested parenthetical detected; flatten into right-branching prose.",
-            fixDirective:
-              "Eliminate nested parentheticals and rewrite as strictly right-branching prose.",
-          });
-        } else if (beforeWords >= 2 && afterWords >= cfg.minTrailingWords) {
-          midClauseCount++;
-          if (insideWords >= cfg.minEmbeddedWords) {
+          if (maxDepth > 1) {
             sentenceFlagged = true;
             violations.push({
               code: "CENTER_EMBEDDING",
-              subtype: "mid_clause_parenthetical",
+              subtype: "nested_parenthetical",
               paragraphIndex,
               excerpt: sentence.slice(topStart, i + 1),
-              detail: `${insideWords}-word parenthetical interrupts the main clause; move to the right edge or split beats.`,
+              detail: "Nested parenthetical detected; flatten into right-branching prose.",
               fixDirective:
-                "Move the mid-sentence parenthetical to the right edge or split into a clean right-branching clause.",
+                "Eliminate nested parentheticals and rewrite as strictly right-branching prose.",
             });
+          } else if (beforeWords >= 2 && afterWords >= cfg.minTrailingWords) {
+            midClauseCount++;
+            if (insideWords >= cfg.minEmbeddedWords) {
+              sentenceFlagged = true;
+              violations.push({
+                code: "CENTER_EMBEDDING",
+                subtype: "mid_clause_parenthetical",
+                paragraphIndex,
+                excerpt: sentence.slice(topStart, i + 1),
+                detail: `${insideWords}-word parenthetical interrupts the main clause; move to the right edge or split beats.`,
+                fixDirective:
+                  "Move the mid-sentence parenthetical to the right edge or split into a clean right-branching clause.",
+              });
+            }
           }
         }
         topStart = -1;
         maxDepth = 0;
+        isIdentifierCall = false;
       }
     }
   }
