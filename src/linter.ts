@@ -467,12 +467,17 @@ function checkCenterEmbedding(
           const inside = sentence.slice(topStart + 1, i);
           const insideWords = countWords(inside);
           const afterWords = countWords(sentence.slice(i + 1));
-          // Exempt compact verification / metric tuples like "(2/2, exit 0)" or "(1 test, exit 0)"
+          // Exempt compact verification tuples like "(2/2, exit 0)" or "(1 test, exit 0)"
+          // AND compact technical key=value tuples like "(midSys=false, perMsgEff=false)"
+          const trimmedInside = inside.trim();
           const isCompactMetricTuple =
-            inside.length <= 32 &&
-            /^(?:\d+(?:\/\d+)?(?:\s+(?:tests?|pass(?:ed|ing)?|fail(?:ed)?|files?|ms|s))?)(?:\s*,\s*(?:exit(?:\s+code)?\s+\d+|\d+\s+(?:pass|fail)(?:ed)?|[\d.]+\s*(?:ms|s)))*$/i.test(
-              inside.trim(),
-            );
+            trimmedInside.length <= 48 &&
+            (/^(?:\d+(?:\/\d+)?(?:\s+(?:tests?|pass(?:ed|ing)?|fail(?:ed)?|assertions?|files?|ms|s))?)(?:\s*,\s*(?:exit(?:\s+code)?\s+\d+|\d+\s+(?:pass|fail|assertions?)(?:ed)?|[\d.]+\s*(?:ms|s)))*$/i.test(
+              trimmedInside,
+            ) ||
+              /^[A-Za-z_][\w.-]*=[\w./:+-]+(?:\s*,\s*[A-Za-z_][\w.-]*=[\w./:+-]+)*$/.test(
+                trimmedInside,
+              ));
 
           if (maxDepth > 1) {
             sentenceFlagged = true;

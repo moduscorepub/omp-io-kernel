@@ -24,9 +24,20 @@ export interface DroidHooksJson {
   }>>;
 }
 
-export function buildDroidHooksJson(repoRoot: string): DroidHooksJson {
+function resolveBunBinary(explicitBin?: string): string {
+  if (explicitBin) return explicitBin;
+  const execPath = process.execPath;
+  if (execPath && path.basename(execPath).toLowerCase().startsWith("bun") && fs.existsSync(execPath)) {
+    return execPath;
+  }
+  return "bun";
+}
+
+export function buildDroidHooksJson(repoRoot: string, opts: { bunBin?: string } = {}): DroidHooksJson {
   const runnerPath = path.join(repoRoot, "adapters", "droid", "hook-runner.ts");
-  const cmd = (ev: string) => `bun run ${JSON.stringify(runnerPath)} ${ev}`;
+  const bunBin = resolveBunBinary(opts.bunBin);
+  const bunToken = bunBin === "bun" ? "bun" : JSON.stringify(bunBin);
+  const cmd = (ev: string) => `${bunToken} run ${JSON.stringify(runnerPath)} ${ev}`;
 
   return {
     hooks: {

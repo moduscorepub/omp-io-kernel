@@ -32,6 +32,9 @@ export interface ProbeCallResult {
   status: number;
   text: string;
   stopReason?: string;
+  contentBlockTypes?: string[];
+  outputTokens?: number;
+  thinkingChars?: number;
   error?: string;
 }
 
@@ -53,9 +56,27 @@ export interface GatewayProbeOptions {
 export interface GatewayProbeReport {
   capabilities: GatewayCapabilities;
   checks: {
-    midConversationSystem: { passed: boolean; status: number; detail: string };
-    topLevelEffort: { passed: boolean; status: number; detail: string };
-    perMessageEffort: { passed: boolean; status: number; detail: string };
+    midConversationSystem: {
+      passed: boolean;
+      status: number;
+      stopReason?: string;
+      contentBlockTypes?: string[];
+      detail: string;
+    };
+    topLevelEffort: {
+      passed: boolean;
+      status: number;
+      behavioralDelta: "confirmed" | "suspect_ignored" | "unconfirmed";
+      outputTokensLow?: number;
+      outputTokensHigh?: number;
+      detail: string;
+    };
+    perMessageEffort: {
+      passed: boolean;
+      status: number;
+      stopReason?: string;
+      detail: string;
+    };
   };
 }
 
@@ -71,7 +92,7 @@ function createFetchDispatcher(opts: GatewayProbeOptions): ProbeDispatcher {
     };
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 20_000);
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 60_000);
     try {
       const resp = await fetch(url, {
         method: "POST",
@@ -81,16 +102,28 @@ function createFetchDispatcher(opts: GatewayProbeOptions): ProbeDispatcher {
       });
       const json = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
       const content = Array.isArray(json.content) ? json.content : [];
+      const contentBlockTypes = content
+        .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object"))
+        .map((b) => String(b.type ?? "unknown"));
       const text = content
         .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object" && (b as Record<string, unknown>).type === "text"))
         .map((b) => String(b.text ?? ""))
         .join("\n")
         .trim();
+      const thinkingChars = content
+        .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === "object" && (b as Record<string, unknown>).type === "thinking"))
+        .reduce((sum, b) => sum + String(b.thinking ?? "").length, 0);
+      const usage = json.usage as Record<string, unknown> | undefined;
+      const outputTokens =
+        usage && typeof usage.output_tokens === "number" ? usage.output_tokens : undefined;
       return {
         ok: resp.ok,
         status: resp.status,
         text,
         stopReason: typeof json.stop_reason === "string" ? json.stop_reason : undefined,
+        contentBlockTypes,
+        outputTokens,
+        thinkingChars,
         error: resp.ok ? undefined : JSON.stringify(json).slice(0, 260),
       };
     } catch (err) {
@@ -107,7 +140,8 @@ function createFetchDispatcher(opts: GatewayProbeOptions): ProbeDispatcher {
 }
 
 /**
- * Runs the 3-check behavioral gateway probe and derives a safe GatewayCapabilities profile.
+ * Runs the 3-check behavioral gateway probe (plus a low-vs-high effort telemetry delta check)
+ * and derives a safe GatewayCapabilities profile.
  */
 export async function probeGatewayCapabilities(
   opts: GatewayProbeOptions,
@@ -119,12 +153,22 @@ export async function probeGatewayCapabilities(
       ? "per-message-effort-2026-07-01"
       : "mid-conversation-output-config-2026-07-01";
 
+  const attachTopEffort = (body: Record<string, unknown>, effort: EffortLevel) => {
+    if (dialect === "bedrock-converse") {
+      body.additionalModelRequestFields = { output_config: { effort } };
+    } else {
+      body.output_config = { effort };
+    }
+  };
+
   // Check A: Behavioral canary for mid-conversation `role: "system"` survival
+  // Use max_tokens: 512 (not 64) so thinking-enabled Opus/Sonnet 5.x models never
+  // exhaust max_tokens inside a thinking block before emitting text!
   const canaryToken = "PROBE_SYS_OK_9471";
   const resA = await dispatch({
     body: {
       model: opts.model,
-      max_tokens: 64,
+      max_tokens: 512,
       system: [{ type: "text", text: "Follow all instructions accurately." }],
       messages: [
         { role: "user", content: [{ type: "text", text: "Say hello in one word." }] },
@@ -141,20 +185,54 @@ export async function probeGatewayCapabilities(
     },
   });
   const sysSurvived = resA.ok && resA.text.includes(canaryToken);
+  const thinkingExhaustedA =
+    resA.ok &&
+    resA.text.length === 0 &&
+    (resA.stopReason === "max_tokens" || Boolean(resA.contentBlockTypes?.includes("thinking")));
 
-  // Check B: Top-level `output_config.effort` passthrough (defeats Opus 5.6 medium default)
+  // Check B1: Top-level `output_config.effort` acceptance (HTTP + valid non-empty reply)
   const bodyB: Record<string, unknown> = {
     model: opts.model,
-    max_tokens: 64,
+    max_tokens: 512,
     messages: [{ role: "user", content: [{ type: "text", text: "Reply with ONLY the word READY." }] }],
   };
-  if (dialect === "bedrock-converse") {
-    bodyB.additionalModelRequestFields = { output_config: { effort: "high" } };
-  } else {
-    bodyB.output_config = { effort: "high" };
-  }
+  attachTopEffort(bodyB, "high");
   const resB = await dispatch({ body: bodyB });
   const topEffortOk = resB.ok && resB.stopReason !== "error" && resB.text.length > 0;
+
+  // Check B2: Behavioral effort-delta telemetry (`low` vs `high` on a small reasoning task)
+  // Distinguishes true Bedrock passthrough from a proxy that silently strips `output_config`.
+  let behavioralDelta: "confirmed" | "suspect_ignored" | "unconfirmed" = "unconfirmed";
+  let outputTokensLow: number | undefined;
+  let outputTokensHigh: number | undefined;
+  if (topEffortOk) {
+    const reasoningPrompt =
+      "A warehouse has 37 crates of 43 items and removes 19 defective items, then packs the rest into boxes of 12. Reply with ONLY the remainder after packing full boxes.";
+    const bodyLow: Record<string, unknown> = {
+      model: opts.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: [{ type: "text", text: reasoningPrompt }] }],
+    };
+    const bodyHigh: Record<string, unknown> = {
+      model: opts.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: [{ type: "text", text: reasoningPrompt }] }],
+    };
+    attachTopEffort(bodyLow, "low");
+    attachTopEffort(bodyHigh, "high");
+    const [rLow, rHigh] = await Promise.all([dispatch({ body: bodyLow }), dispatch({ body: bodyHigh })]);
+    outputTokensLow = rLow.outputTokens;
+    outputTokensHigh = rHigh.outputTokens;
+    const lowThink = rLow.thinkingChars ?? 0;
+    const highThink = rHigh.thinkingChars ?? 0;
+    if (outputTokensLow !== undefined && outputTokensHigh !== undefined) {
+      if (outputTokensHigh > outputTokensLow || highThink > lowThink) {
+        behavioralDelta = "confirmed";
+      } else {
+        behavioralDelta = "suspect_ignored";
+      }
+    }
+  }
 
   // Check C: Per-message `output_config.effort` inside mid-conversation `role: "system"`
   let perMsgEffortOk = false;
@@ -162,7 +240,7 @@ export async function probeGatewayCapabilities(
   if (sysSurvived) {
     const bodyC: Record<string, unknown> = {
       model: opts.model,
-      max_tokens: 64,
+      max_tokens: 512,
       messages: [
         { role: "user", content: [{ type: "text", text: "Say hi." }] },
         {
@@ -203,20 +281,32 @@ export async function probeGatewayCapabilities(
       midConversationSystem: {
         passed: sysSurvived,
         status: resA.status,
+        stopReason: resA.stopReason,
+        contentBlockTypes: resA.contentBlockTypes,
         detail: sysSurvived
           ? "Canary token echoed; mid-conversation role:system reaches model."
-          : `Stripped or rejected (status=${resA.status}${resA.error ? `, ${resA.error}` : `, text=${JSON.stringify(resA.text.slice(0, 60))}`}); using XML-fenced user-turn fallback.`,
+          : thinkingExhaustedA
+            ? `Thinking block exhausted max_tokens before emitting text (status=${resA.status}, stopReason=${resA.stopReason ?? "unknown"}, blocks=${JSON.stringify(resA.contentBlockTypes ?? [])}); retry with higher max_tokens or check model.`
+            : `Stripped or rejected (status=${resA.status}, stopReason=${resA.stopReason ?? "unknown"}, blocks=${JSON.stringify(resA.contentBlockTypes ?? [])}${resA.error ? `, ${resA.error}` : `, text=${JSON.stringify(resA.text.slice(0, 60))}`}); using XML-fenced user-turn fallback.`,
       },
       topLevelEffort: {
         passed: topEffortOk,
         status: resB.status,
+        behavioralDelta,
+        outputTokensLow,
+        outputTokensHigh,
         detail: topEffortOk
-          ? "Top-level output_config.effort accepted."
+          ? behavioralDelta === "confirmed"
+            ? `Top-level output_config.effort accepted and behavioral delta confirmed (low=${outputTokensLow}tok -> high=${outputTokensHigh}tok).`
+            : behavioralDelta === "suspect_ignored"
+              ? `Top-level output_config.effort accepted (HTTP ${resB.status}) but low vs high output tokens showed no increase (low=${outputTokensLow}tok, high=${outputTokensHigh}tok) — gateway may be silently ignoring output_config.`
+              : `Top-level output_config.effort accepted (HTTP ${resB.status}; effort delta unconfirmed without usage telemetry).`
           : `Rejected or errored (status=${resB.status}${resB.error ? `, ${resB.error}` : ""}).`,
       },
       perMessageEffort: {
         passed: perMsgEffortOk,
         status: resC.status,
+        stopReason: resC.stopReason,
         detail: perMsgEffortOk
           ? `Per-message output_config.effort accepted with ${betaName}.`
           : `Rejected or unsupported (status=${resC.status}${resC.error ? `, ${resC.error}` : ""}); holding fixed session-level effort (${capabilities.fixedSessionEffort}) to protect prompt cache.`,
@@ -243,13 +333,17 @@ if (isMainModule) {
   let model = process.env.OMP_PROBE_MODEL ?? "claude-opus-5-6";
   let dialect: GatewayDialect = "direct";
   let outPath = DEFAULT_GATEWAY_CAPS_PATH;
+  let timeoutMs = 60_000;
+  let fixedSessionEffort: EffortLevel = "high";
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--endpoint" && argv[i + 1]) endpointUrl = argv[++i]!;
+    if ((a === "--endpoint" || a === "--url") && argv[i + 1]) endpointUrl = argv[++i]!;
     else if (a === "--model" && argv[i + 1]) model = argv[++i]!;
     else if (a === "--dialect" && argv[i + 1]) dialect = argv[++i] as GatewayDialect;
     else if (a === "--out" && argv[i + 1]) outPath = argv[++i]!;
+    else if (a === "--timeout" && argv[i + 1]) timeoutMs = Number(argv[++i]!);
+    else if (a === "--effort" && argv[i + 1]) fixedSessionEffort = argv[++i] as EffortLevel;
   }
 
   const report = await probeGatewayCapabilities({
@@ -257,6 +351,8 @@ if (isMainModule) {
     apiKey: process.env.ANTHROPIC_API_KEY,
     model,
     dialect,
+    timeoutMs,
+    fixedSessionEffort,
   });
   writeGatewayCapabilities(report.capabilities, outPath);
   console.log(JSON.stringify({ outPath, ...report }, null, 2));

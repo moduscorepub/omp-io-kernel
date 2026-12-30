@@ -3,41 +3,60 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OMP_AGENT_DIR="${OMP_AGENT_DIR:-$HOME/.omp/agent}"
-EXT_DIR="$OMP_AGENT_DIR/extensions"
-EXT_FILE="$EXT_DIR/io-kernel.ts"
-CONFIG_FILE="$OMP_AGENT_DIR/config.yml"
-CONFIG_ENTRY="${OMP_AGENT_DIR/#$HOME/~}/extensions/io-kernel.ts"
 
 REGISTER_CONFIG=1
 UNINSTALL=0
 
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --agent-dir)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "--agent-dir requires a path argument" >&2
+        exit 1
+      fi
+      OMP_AGENT_DIR="$2"
+      shift 2
+      ;;
+    --agent-dir=*)
+      OMP_AGENT_DIR="${1#*=}"
+      shift
+      ;;
     --no-config)
       REGISTER_CONFIG=0
+      shift
       ;;
     --uninstall)
       UNINSTALL=1
+      shift
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./scripts/install.sh [--no-config] [--uninstall]
+Usage: ./scripts/install.sh [--agent-dir <path>] [--no-config] [--uninstall]
 
-Installs the omp-io-kernel extension wrapper into ~/.omp/agent/extensions/io-kernel.ts
-and registers it in ~/.omp/agent/config.yml.
+Installs the omp-io-kernel extension wrapper into <agent-dir>/extensions/io-kernel.ts
+(default: ~/.omp/agent, or $OMP_AGENT_DIR), binds <agent-dir>/io-kernel-gateway-caps.json,
+and registers the extension in <agent-dir>/config.yml.
 
 Options:
-  --no-config   Write the extension wrapper file without editing config.yml
-  --uninstall   Remove the extension wrapper and its entry from config.yml
+  --agent-dir <path>  Target agent config directory (default: ~/.omp/agent)
+  --no-config         Write the extension wrapper file without editing config.yml
+  --uninstall         Remove the extension wrapper and its entry from config.yml
 EOF
       exit 0
       ;;
     *)
-      echo "Unknown option: $arg" >&2
+      echo "Unknown option: $1" >&2
       exit 1
       ;;
   esac
 done
+
+OMP_AGENT_DIR="${OMP_AGENT_DIR/#\~/$HOME}"
+EXT_DIR="$OMP_AGENT_DIR/extensions"
+EXT_FILE="$EXT_DIR/io-kernel.ts"
+CAPS_FILE="$OMP_AGENT_DIR/io-kernel-gateway-caps.json"
+CONFIG_FILE="$OMP_AGENT_DIR/config.yml"
+CONFIG_ENTRY="${OMP_AGENT_DIR/#$HOME/~}/extensions/io-kernel.ts"
 
 if [ "$UNINSTALL" -eq 1 ]; then
   rm -f "$EXT_FILE"
@@ -72,12 +91,17 @@ mkdir -p "$EXT_DIR"
 cat > "$EXT_FILE" <<EOF
 /**
  * OMP live extension entrypoint for omp-io-kernel.
- * Re-exports the canonical zero-dependency Anthropic+OpenAI IO-Kernel extension.
+ * Re-exports the canonical zero-dependency Anthropic+OpenAI IO-Kernel extension
+ * bound explicitly to this agent directory's gateway capabilities profile.
  */
-export { default } from "$REPO_DIR/src/omp-extension.ts";
+import { createIoKernelExtension } from "$REPO_DIR/src/omp-extension.ts";
+
+export default createIoKernelExtension({
+  gatewayCapsPath: "$CAPS_FILE",
+});
 EOF
 
-echo "Wrote extension wrapper: $EXT_FILE -> $REPO_DIR/src/omp-extension.ts"
+echo "Wrote extension wrapper: $EXT_FILE -> $REPO_DIR/src/omp-extension.ts (caps: $CAPS_FILE)"
 
 if [ "$REGISTER_CONFIG" -eq 0 ]; then
   echo "Skipped config.yml update (--no-config). Add '$CONFIG_ENTRY' under extensions: manually."

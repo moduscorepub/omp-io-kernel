@@ -56,9 +56,7 @@ export const DEFAULT_GATEWAY_CAPS: GatewayCapabilities = {
 };
 
 export const DEFAULT_GATEWAY_CAPS_PATH = path.join(
-  os.homedir(),
-  ".omp",
-  "agent",
+  process.env.OMP_AGENT_DIR || path.join(os.homedir(), ".omp", "agent"),
   "io-kernel-gateway-caps.json",
 );
 

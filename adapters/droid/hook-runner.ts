@@ -25,6 +25,7 @@ import {
 } from "../../core/contract";
 import { detectClaudeIsm, looksLikeClarifyingQuestion } from "../../core/de-slop";
 import {
+  isShellToolName,
   loadLedgerFromFile,
   saveLedgerToFile,
 } from "../../core/ledger";
@@ -130,6 +131,14 @@ export function handleDroidHookEvent(
     const rawOut = extractOutputText(payload);
     const exitCode = typeof payload.exit_code === "number" ? payload.exit_code : 0;
 
+    // Factory Droid's PreToolUse hook is scoped to `matcher: "Execute"`, so non-shell tools
+    // (Read, Grep, Glob, Edit, Write, Create, MultiEdit) reach PostToolUse without PreToolUse.
+    // Record their tool start here so `toolCallsThisTurn`, `mutatingCallsThisTurn`, and
+    // `dirtyFiles` stay 100% accurate for the Stop gates!
+    if (!isShellToolName(toolName)) {
+      ledger.recordToolStart(toolName, toolInput);
+    }
+
     ledger.recordToolResult({
       toolName,
       input: toolInput,
@@ -154,7 +163,8 @@ export function handleDroidHookEvent(
   }
 
   if (eventName === "stop" || eventName === "subagent-stop") {
-    // Never interfere with user-aborted, errored, or refused turns
+    // Never interfere with user-aborted, errored, or refused turns, and never loop
+    // if Droid signals `stop_hook_active: true` without a fresh bounce budget.
     const stopReason = String(payload.stop_reason ?? "").toLowerCase();
     if (
       payload.aborted ||
@@ -168,6 +178,9 @@ export function handleDroidHookEvent(
 
     const reply = String(payload.last_assistant_message ?? payload.assistant_response ?? "").trim();
     const snap = ledger.snapshot();
+    if (payload.stop_hook_active && (snap.bouncesThisTurn >= 1 || !payload.session_id)) {
+      return { exitCode: 0 };
+    }
 
     // Also inspect pending Execute commands: if any verification command stayed pending
     // (because Droid omitted PostToolUse on non-zero exit), verification did NOT pass!
@@ -176,6 +189,7 @@ export function handleDroidHookEvent(
 
     // 1. Recon-before-asking gate
     if (
+      reply.length > 0 &&
       snap.repoScopedTurn &&
       snap.toolCallsThisTurn === 0 &&
       looksLikeClarifyingQuestion(reply) &&
@@ -190,7 +204,7 @@ export function handleDroidHookEvent(
     }
 
     // 2. Unverified-edit / premature-handoff gate
-    const deSlop = detectClaudeIsm(reply);
+    const deSlop = reply.length > 0 ? detectClaudeIsm(reply) : { passed: true, score: 10, violations: [] };
     const handoffs = deSlop.violations
       .filter((v) => v.code === "HANDOFF_OR_PERMISSION_CLOSER")
       .map((v) => v.excerpt);
@@ -205,7 +219,7 @@ export function handleDroidHookEvent(
     }
 
     // 3. De-slop rewrite bounce (strictly bounded)
-    if (!deSlop.passed && ledger.canBounce("de_slop")) {
+    if (reply.length > 0 && !deSlop.passed && ledger.canBounce("de_slop")) {
       ledger.recordBounce("de_slop");
       saveLedgerToFile(ledgerPath, ledger);
       return {

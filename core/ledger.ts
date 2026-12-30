@@ -61,7 +61,7 @@ export interface LedgerSnapshot {
 export const MAX_BOUNCES_PER_TURN = 2;
 export const MAX_BOUNCES_PER_GATE = 1;
 
-const MUTATING_TOOL_RE = /^(?:edit|write|patch|create|delete|rm|mv|apply_patch|multiedit|notebookedit)$/i;
+const MUTATING_TOOL_RE = /^(?:edit|write|patch|create|delete|rm|mv|apply_?patch|multiedit|notebookedit)$/i;
 const RECON_TOOL_RE = /^(?:read|view|grep|rg|find|glob|ls|search|codegraph|list_dir|read_file)$/i;
 const SHELL_TOOL_RE = /^(?:bash|execute|shell|run_command|terminal)$/i;
 
@@ -147,6 +147,10 @@ export function extractMutatedPaths(toolName: string, input: unknown): string[] 
     }
   }
   return out;
+}
+
+export function isShellToolName(toolName: string): boolean {
+  return SHELL_TOOL_RE.test(toolName.trim());
 }
 
 export function isVerificationCommand(cmd: string): boolean {

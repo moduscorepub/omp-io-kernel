@@ -153,21 +153,50 @@ describe("adapters/: omp control plane, Opus 5.6 safety invariants, droid, and d
     expect(applied.usedMidConversationSystem).toBe(false);
     expect((applied.payload.output_config as any).effort).toBe("high");
 
-    // Case 2: Direct API passes all 3 checks
+    // Case 2: Direct API passes all 3 checks + confirms behavioral low-vs-high effort delta
     const directReport = await probeGatewayCapabilities({
       endpointUrl: "https://api.anthropic.com",
       model: "claude-opus-5-6",
       dialect: "direct",
       dispatcher: async ({ body }) => {
+        expect(Number(body.max_tokens)).toBeGreaterThanOrEqual(512);
         const raw = JSON.stringify(body);
-        if (raw.includes("PROBE_SYS_OK_9471")) return { ok: true, status: 200, text: "PROBE_SYS_OK_9471" };
-        if (raw.includes("EFFORT_LOW_OK")) return { ok: true, status: 200, text: "EFFORT_LOW_OK" };
-        return { ok: true, status: 200, text: "READY" };
+        if (raw.includes("PROBE_SYS_OK_9471")) return { ok: true, status: 200, text: "PROBE_SYS_OK_9471", contentBlockTypes: ["text"] };
+        if (raw.includes("EFFORT_LOW_OK")) return { ok: true, status: 200, text: "EFFORT_LOW_OK", contentBlockTypes: ["text"] };
+        const effort = (body.output_config as { effort?: string } | undefined)?.effort;
+        if (raw.includes("warehouse")) {
+          return effort === "high"
+            ? { ok: true, status: 200, text: "10", outputTokens: 210, thinkingChars: 640, contentBlockTypes: ["thinking", "text"] }
+            : { ok: true, status: 200, text: "10", outputTokens: 24, thinkingChars: 40, contentBlockTypes: ["thinking", "text"] };
+        }
+        return { ok: true, status: 200, text: "READY", contentBlockTypes: ["text"] };
       },
     });
     expect(directReport.capabilities.supportsMidConversationSystem).toBe(true);
     expect(directReport.capabilities.supportsPerMessageEffort).toBe(true);
+    expect(directReport.checks.topLevelEffort.behavioralDelta).toBe("confirmed");
     expect(DEFAULT_GATEWAY_CAPS.supportsMidConversationSystem).toBe(false);
+
+    // Case 3: Thinking exhaustion on Check A + silently ignored top-level effort flagged honestly
+    const suspectReport = await probeGatewayCapabilities({
+      endpointUrl: "https://gateway.invalid/v1",
+      model: "claude-opus-5-5",
+      dialect: "direct",
+      dispatcher: async ({ body }) => {
+        const raw = JSON.stringify(body);
+        if (raw.includes("PROBE_SYS_OK_9471")) {
+          return { ok: true, status: 200, text: "", stopReason: "max_tokens", contentBlockTypes: ["thinking"] };
+        }
+        if (raw.includes("warehouse")) {
+          return { ok: true, status: 200, text: "10", outputTokens: 18, thinkingChars: 0, contentBlockTypes: ["text"] };
+        }
+        return { ok: true, status: 200, text: "READY", contentBlockTypes: ["text"] };
+      },
+    });
+    expect(suspectReport.capabilities.supportsMidConversationSystem).toBe(false);
+    expect(suspectReport.checks.midConversationSystem.detail).toContain("Thinking block exhausted max_tokens");
+    expect(suspectReport.checks.topLevelEffort.behavioralDelta).toBe("suspect_ignored");
+    expect(suspectReport.checks.topLevelEffort.detail).toContain("silently ignoring output_config");
   });
 
   test("adapters/omp 4-stage runtime: prefetch, duplicate-failure block, noise-slicer, recon/unverified-edit/verifier bounces capped at 2", async () => {
@@ -363,6 +392,33 @@ describe("adapters/: omp control plane, Opus 5.6 safety invariants, droid, and d
       );
       expect(preCompact.exitCode).toBe(0);
       expect(preCompact.stdout).toContain("<goal-anchor>");
+
+      // Regression: PostToolUse-only tools (Read/Edit never hit PreToolUse because matcher="Execute")
+      // 1) Read updates toolCallsThisTurn so Stop does NOT false-fire Recon gate
+      const sRead = "droid_post_read";
+      handleDroidHookEvent("user-prompt-submit", { session_id: sRead, cwd: repoRoot, prompt: "check auth.ts" }, { ledgerDir: tmpDir });
+      handleDroidHookEvent("post-tool-use", { session_id: sRead, tool_name: "Read", tool_input: { file_path: "src/auth.ts" }, tool_output: "export const x = 1;" }, { ledgerDir: tmpDir });
+      const stopAfterRead = handleDroidHookEvent("stop", { session_id: sRead, last_assistant_message: "Which branch should I deploy?" }, { ledgerDir: tmpDir });
+      expect(stopAfterRead.exitCode).toBe(0);
+
+      // 2) Edit via PostToolUse records dirtyFiles & mutatingCalls -> Stop DOES fire Unverified-Edit (exit 2),
+      //    and subsequent stop_hook_active: true exits 0 cleanly without looping
+      const sEdit = "droid_post_edit";
+      handleDroidHookEvent("user-prompt-submit", { session_id: sEdit, cwd: repoRoot, prompt: "fix parser.ts" }, { ledgerDir: tmpDir });
+      handleDroidHookEvent("post-tool-use", { session_id: sEdit, tool_name: "Edit", tool_input: { file_path: "src/parser.ts" }, tool_output: "updated" }, { ledgerDir: tmpDir });
+      const stopUnverified = handleDroidHookEvent("stop", { session_id: sEdit, last_assistant_message: "Updated src/parser.ts." }, { ledgerDir: tmpDir });
+      expect(stopUnverified.exitCode).toBe(2);
+      expect(stopUnverified.stderr).toContain("src/parser.ts");
+      const stopLoopGuard = handleDroidHookEvent("stop", { session_id: sEdit, stop_hook_active: true, last_assistant_message: "Updated src/parser.ts." }, { ledgerDir: tmpDir });
+      expect(stopLoopGuard.exitCode).toBe(0);
+
+      // 3) hooks.json resolves absolute bun binary path so non-login shells never fail exit 127
+      const hooksJson = JSON.parse(fs.readFileSync(res.hooksPath, "utf8"));
+      const stopCmd: string = hooksJson.hooks.Stop[0].hooks[0].command;
+      expect(stopCmd).toContain("hook-runner.ts");
+      if (path.basename(process.execPath).toLowerCase().startsWith("bun")) {
+        expect(stopCmd).toContain(process.execPath);
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -250,5 +250,12 @@ describe("linter: seam #7 & #8 defect fixes", () => {
     const heresSummary = lintOutboundProse("Here's a summary of the wire patch changes.");
     expect(heresSummary.passed).toBe(false);
     expect(heresSummary.violations[0]?.code).toBe("PREAMBLE_FILLER");
+    // Compact verification tuples and key=value status tuples are NOT center-embedding prose clutter
+    const statusLine =
+      "A fresh session shows gw=direct (midSys=false, perMsgEff=false), gate holding, and rerouted adapters.";
+    expect(lintOutboundProse(statusLine).passed).toBe(true);
+    const verifyLine =
+      "Fixed `src/a.ts:7` and `bun test` passed (1 test, 3 assertions, exit 0), covering boundary expiry.";
+    expect(lintOutboundProse(verifyLine).passed).toBe(true);
   });
 });
