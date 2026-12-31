@@ -25,7 +25,7 @@ export function buildDevinAgentsMarkdown(): string {
 export function buildDevinSkillMarkdown(): string {
   return `---
 name: execution-rigor
-description: Enforce recon-first workspace inspection, duplicate-failure pivoting, self-verified completion, and plain concrete reporting without status-report scaffolding or premature handoffs.
+description: Use on EVERY coding, bug-fix, debugging, refactoring, test-fixing, or repository inspection task. Enforces inspecting files before asking, running tests/builds yourself instead of handing verification back, pivoting after failed commands, and replying in 2-4 plain sentences with file:line and exit codes (no bold section headers or status reports).
 ---
 
 # Execution Rigor

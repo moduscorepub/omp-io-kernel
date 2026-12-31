@@ -412,13 +412,29 @@ describe("adapters/: omp control plane, Opus 5.6 safety invariants, droid, and d
       const stopLoopGuard = handleDroidHookEvent("stop", { session_id: sEdit, stop_hook_active: true, last_assistant_message: "Updated src/parser.ts." }, { ledgerDir: tmpDir });
       expect(stopLoopGuard.exitCode).toBe(0);
 
-      // 3) hooks.json resolves absolute bun binary path so non-login shells never fail exit 127
+      // 3) hooks.json uses flat top-level event keys (no outer "hooks" wrapper, which Droid rejects)
+      //    and resolves absolute bun binary path so non-login shells never fail exit 127
       const hooksJson = JSON.parse(fs.readFileSync(res.hooksPath, "utf8"));
-      const stopCmd: string = hooksJson.hooks.Stop[0].hooks[0].command;
+      expect("hooks" in hooksJson).toBe(false);
+      expect(Array.isArray(hooksJson.UserPromptSubmit)).toBe(true);
+      expect(Array.isArray(hooksJson.Stop)).toBe(true);
+      const stopCmd: string = hooksJson.Stop[0].hooks[0].command;
       expect(stopCmd).toContain("hook-runner.ts");
       if (path.basename(process.execPath).toLowerCase().startsWith("bun")) {
         expect(stopCmd).toContain(process.execPath);
       }
+
+      // 4) Re-installing over a legacy nested `{ "hooks": { ... } }` file auto-migrates cleanly to flat keys
+      fs.writeFileSync(
+        res.hooksPath,
+        JSON.stringify({ hooks: { CustomEvent: [{ hooks: [{ type: "command", command: "echo hi" }] }] } }),
+        "utf8",
+      );
+      installDroidAdapter({ repoRoot, factoryDir, agentsOutPath: null });
+      const migrated = JSON.parse(fs.readFileSync(res.hooksPath, "utf8"));
+      expect("hooks" in migrated).toBe(false);
+      expect(Array.isArray(migrated.CustomEvent)).toBe(true);
+      expect(Array.isArray(migrated.Stop)).toBe(true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

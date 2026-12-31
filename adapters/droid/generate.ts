@@ -12,8 +12,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { BEHAVIORAL_CONTRACT } from "../../core/contract";
 
-export interface DroidHooksJson {
-  hooks: Record<string, Array<{
+export type DroidHooksJson = Record<
+  string,
+  Array<{
     matcher?: string;
     hooks: Array<{
       type: "command";
@@ -21,8 +22,8 @@ export interface DroidHooksJson {
       timeout?: number;
       onFailure?: "block" | "warn";
     }>;
-  }>>;
-}
+  }>
+>;
 
 function resolveBunBinary(explicitBin?: string): string {
   if (explicitBin) return explicitBin;
@@ -33,6 +34,11 @@ function resolveBunBinary(explicitBin?: string): string {
   return "bun";
 }
 
+/**
+ * Generates standalone `.factory/hooks.json` with event names directly at top level
+ * (Factory Droid expects flat top-level event keys in `hooks.json`, NOT wrapped in an outer
+ * `{ "hooks": ... }` object, which Droid rejects with "Hook event is not supported by Droid").
+ */
 export function buildDroidHooksJson(repoRoot: string, opts: { bunBin?: string } = {}): DroidHooksJson {
   const runnerPath = path.join(repoRoot, "adapters", "droid", "hook-runner.ts");
   const bunBin = resolveBunBinary(opts.bunBin);
@@ -40,39 +46,37 @@ export function buildDroidHooksJson(repoRoot: string, opts: { bunBin?: string } 
   const cmd = (ev: string) => `${bunToken} run ${JSON.stringify(runnerPath)} ${ev}`;
 
   return {
-    hooks: {
-      UserPromptSubmit: [
-        {
-          hooks: [{ type: "command", command: cmd("user-prompt-submit"), timeout: 5 }],
-        },
-      ],
-      PreToolUse: [
-        {
-          matcher: "Execute",
-          hooks: [{ type: "command", command: cmd("pre-tool-use"), timeout: 5, onFailure: "block" }],
-        },
-      ],
-      PostToolUse: [
-        {
-          hooks: [{ type: "command", command: cmd("post-tool-use"), timeout: 5 }],
-        },
-      ],
-      Stop: [
-        {
-          hooks: [{ type: "command", command: cmd("stop"), timeout: 10, onFailure: "block" }],
-        },
-      ],
-      SubagentStop: [
-        {
-          hooks: [{ type: "command", command: cmd("subagent-stop"), timeout: 10, onFailure: "block" }],
-        },
-      ],
-      PreCompact: [
-        {
-          hooks: [{ type: "command", command: cmd("pre-compact"), timeout: 5 }],
-        },
-      ],
-    },
+    UserPromptSubmit: [
+      {
+        hooks: [{ type: "command", command: cmd("user-prompt-submit"), timeout: 5 }],
+      },
+    ],
+    PreToolUse: [
+      {
+        matcher: "Execute",
+        hooks: [{ type: "command", command: cmd("pre-tool-use"), timeout: 5, onFailure: "block" }],
+      },
+    ],
+    PostToolUse: [
+      {
+        hooks: [{ type: "command", command: cmd("post-tool-use"), timeout: 5 }],
+      },
+    ],
+    Stop: [
+      {
+        hooks: [{ type: "command", command: cmd("stop"), timeout: 10, onFailure: "block" }],
+      },
+    ],
+    SubagentStop: [
+      {
+        hooks: [{ type: "command", command: cmd("subagent-stop"), timeout: 10, onFailure: "block" }],
+      },
+    ],
+    PreCompact: [
+      {
+        hooks: [{ type: "command", command: cmd("pre-compact"), timeout: 5 }],
+      },
+    ],
   };
 }
 
@@ -147,7 +151,7 @@ export function installDroidAdapter(params: {
       const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
       const existingHooks = settings.hooks as Record<string, unknown> | undefined;
       if (existingHooks && typeof existingHooks === "object") {
-        for (const ev of Object.keys(desired.hooks)) {
+        for (const ev of Object.keys(desired)) {
           if (ev in existingHooks) {
             settingsOverlapWarnings.push(
               `Event "${ev}" exists in ${settingsPath}; defining it in ${hooksPath} replaces the settings.json entry. Consolidate any custom "${ev}" commands into ${hooksPath}.`,
@@ -160,13 +164,25 @@ export function installDroidAdapter(params: {
     }
   }
 
-  // Merge safely with any existing non-overlapping hooks in hooks.json
-  let merged: DroidHooksJson = desired;
+  // Merge safely with any existing non-overlapping events in hooks.json,
+  // auto-migrating any legacy nested `{ "hooks": { ... } }` file to flat top-level events.
+  let merged: DroidHooksJson = { ...desired };
   if (fs.existsSync(hooksPath)) {
     try {
-      const prev = JSON.parse(fs.readFileSync(hooksPath, "utf8")) as Partial<DroidHooksJson>;
-      if (prev.hooks && typeof prev.hooks === "object") {
-        merged = { hooks: { ...prev.hooks, ...desired.hooks } };
+      const prev = JSON.parse(fs.readFileSync(hooksPath, "utf8")) as Record<string, unknown>;
+      if (prev && typeof prev === "object") {
+        const legacyNested =
+          prev.hooks && typeof prev.hooks === "object" && !Array.isArray(prev.hooks)
+            ? (prev.hooks as DroidHooksJson)
+            : null;
+        const prevEvents: Record<string, unknown> = legacyNested ?? prev;
+        const cleanedPrev: DroidHooksJson = {};
+        for (const [k, v] of Object.entries(prevEvents)) {
+          if (k !== "hooks" && Array.isArray(v)) {
+            cleanedPrev[k] = v as DroidHooksJson[string];
+          }
+        }
+        merged = { ...cleanedPrev, ...desired };
       }
     } catch {
       // overwrite malformed hooks.json cleanly
